@@ -1,0 +1,10 @@
+[client]
+showErrorDetails = true
+
+[server]
+port = 8502
+address = "localhost"
+headless = true
+
+[logger]
+level = "info"

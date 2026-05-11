@@ -1,0 +1,175 @@
+# Companies confirmed to use Greenhouse job board API
+GREENHOUSE_COMPANIES = [
+    # Fintech / Payments
+    "stripe", "brex", "affirm", "chime", "plaid", "coinbase", "robinhood",
+    "wealthfront", "carta", "mercury", "rippling", "modern-treasury", "marqeta",
+    "melio", "drivewealth", "bitgo", "nuvei", "flywire", "remitly", "recharge",
+    "riskified", "signifyd", "forter", "truework", "privacydynamics",
+
+    # Consumer / Marketplace
+    "airbnb", "doordash", "instacart", "lyft", "opendoor", "redfin", "nextdoor",
+    "whatnot", "faire", "grubhub", "hopper", "priceline", "underdog", "gopuff",
+
+    # Enterprise SaaS
+    "notion", "figma", "asana", "airtable", "loom", "retool", "webflow",
+    "miro", "clickup", "coda", "productboard", "lattice", "gusto", "rippling",
+    "zendesk", "freshworks", "outreach", "highspot", "seismic", "gong",
+    "mindtickle", "pendo", "amplitude", "braze", "segment", "sendbird",
+    "contentful", "lokalise", "typeform", "qualtrics", "intercom",
+
+    # Dev Tools / Cloud / Security
+    "gitlab", "hashicorp", "sourcegraph", "render", "snyk", "launchdarkly",
+    "cloudflare", "fastly", "netlify", "replicated", "split", "datadog",
+    "elastic", "confluent", "cockroachdb", "snowflake", "databricks",
+    "mongodb", "fivetran", "sigma", "imply", "cribl", "grafana", "wandb",
+    "vanta", "verkada", "okta", "crowdstrike", "jumpcloud", "kandji",
+    "lacework", "illumio", "tanium", "cybereason", "axonius", "uptycs",
+
+    # AI / ML
+    "anthropic", "glean", "pinecone", "forethought", "cohere",
+
+    # Social / Media / Gaming
+    "reddit", "discord", "twitch", "pinterest", "squarespace", "strava",
+    "vimeo", "soundcloud", "niantic", "nytimes",
+
+    # Health / Bio
+    "ro", "onemedical", "virta", "noom", "lyra", "flatiron", "benchling",
+    "human-interest", "color",
+
+    # Misc Tech
+    "square", "dropbox", "box", "twilio", "sendgrid", "samsara", "waymo",
+    "flexport", "lob", "radar", "rollbar", "gem", "gem-co", "podium",
+    "smartsheet", "workiva", "veeva", "pagerduty", "rubrik", "toast",
+    "dynatrace", "domo", "deepmind", "sentry", "instabase", "heap",
+    "expensify", "ironclad", "onfido", "dovetail", "descript", "envoy",
+    "persona", "postman", "lovevery", "lumos", "motive", "radar-co",
+    "superhuman", "thoughtspot", "fullstory", "forter", "foursquare",
+    "homebase", "lendingtree", "homelight", "nerdwallet", "blend-labs",
+    "blend", "remoteok-inc", "benchmarkemail", "canva", "duolingo",
+    "checkr", "workato", "yotpo", "zapier", "zoom", "zscaler", "hubspot",
+    "dataiku", "virta-health", "appfolio", "pagerduty", "zendesk",
+    "looker", "brex", "retool", "netlify", "fastly",
+    "bigcommerce", "attentive", "klaviyo", "wix",
+    # Additional growth-stage
+    "ramp", "scale", "deel", "navan", "rippling", "brainware",
+    "addepar", "alphasense", "benchling", "coda", "kyndryl",
+    "alchemy", "chainalysis", "dydx", "gemini", "opensea",
+    "sentry", "census", "cohere", "labelbox", "huggingface",
+    "crunchbase", "clearbit", "demandbase", "crossbeam",
+    "productboard", "posthog", "supabase-io", "planetscale",
+    "neon-database", "turso", "clickhouse", "motherduck",
+    "svix", "inngest", "trigger",
+    "cloudsmith", "doppler", "buildkite",
+    "cortexclick", "harness", "honeycomb", "o11y",
+    "linear", "height-app", "shortcut",
+    "coreweave", "modal-labs", "replicate-hq", "baseten",
+    "perplexity-ai", "mistral", "together-ai", "anyscale",
+    "weights-biases", "determined-ai", "run-ai", "lightning-ai",
+]
+
+# Companies confirmed to use Lever job board API
+LEVER_COMPANIES = [
+    "netflix", "shopify", "eventbrite", "palantir",
+    "mixpanel", "attentive-mobile", "bigcommerce", "calm",
+    "coursera", "dbt-labs", "grammarly", "headspace",
+    "hopin", "lemonade", "liveperson", "messagebird",
+    "miro", "nerdwallet", "gopuff",
+    # Additional Lever companies
+    "afterpay", "agent-iq", "agentiq", "airbase",
+    "algolia", "allbirds", "alloy", "alphasense",
+    "alto", "amplitude-com", "andela", "angellist",
+    "angi", "articulate", "authentic8", "auto1",
+    "avalara", "avant", "aviata", "axway",
+    "bamboohr", "benevity", "bestow", "betterment",
+    "beyond-finance", "bitrise", "blockfi", "bolt",
+    "braze-com", "brightly", "brightcove", "brightflag",
+    "brigit", "brilliant-org", "bringg", "britive",
+    "buoyant", "butcherbox", "cameo", "captivate",
+    "celonis", "census-com", "chain-inc", "chime-com",
+    "chili-piper", "chronicle-security", "civis",
+    "clarity-ai", "clearbit-com", "codefresh", "codesignal",
+    "color-health", "conversica", "conviva", "crossriver",
+    "customink", "d2l", "dataminr", "datum",
+    "dedrone", "deepl", "detectify", "devron",
+    "dialpad", "disco-corp", "disqus", "divestopedia",
+    "dolby", "domio", "donutapp", "dosomething",
+    "drivewealth-com", "drift", "dribbble", "dug-security",
+    "duetto", "echo-inc", "ekata", "elise-ai",
+    "emotive", "employ-inc", "energize-capital",
+    "exact-sciences", "exceptional-minds", "exiger",
+    "expensify-com", "faire-com", "fetch-rewards",
+    "fivetran-com", "fleet-com", "flixbus", "float-jobs",
+    "formstack", "founded", "fundrise", "getaround",
+    "ghost-foundation", "glofox", "glossgenius",
+    "glooko", "grabbing", "graza", "groq",
+    "guardian-life", "heap-analytics", "hello-fresh",
+    "hippo-insurance", "homelight-com", "hopin-inc",
+    "hunter-io", "hyperscience", "iex-trading",
+    "imperfect-foods", "indeed-com", "inflection-ai",
+    "inktale", "insightly", "interplay-learning",
+    "iterative-ai", "jobot", "juniper-networks",
+    "k2-integrity", "kaltura", "kameleoon",
+    "knotch", "lacework-com", "leadiq",
+    "lightspeed-hq", "lokalise-com", "mailchimp",
+    "mailgun", "mapbox", "melio-payments",
+    "mentis", "mindbody", "mix-inc", "mixrank",
+    "moonbase-health", "moz", "multivac",
+    "nomad-health", "noom-inc", "nylas", "olive-ai",
+    "openenvoy", "oracle-netsuite", "orca-security",
+    "outbrain", "pacvue", "paperspace", "paradox-ai",
+    "parsons-corp", "patch", "pave-inc", "paychex",
+    "pentest-ltd", "phenom-people", "pipeline-crm",
+    "plum-hq", "polygon-technology", "postnl",
+    "pristine-corp", "proof-hq", "proofpoint",
+    "px-inc", "quantcast", "queenly", "rapyd",
+    "rapid-api", "relay-payments", "renew-home",
+    "repay-holdings", "reply-io", "resource-solutions",
+    "retrograde", "revel-systems", "revolut",
+    "roam-research", "rocket-companies", "roper-tech",
+    "roots-automation", "seismic-com", "semaphore",
+    "simplerisk", "skeepers", "skio", "slate-co",
+    "slice-app", "sonatype", "sonos",
+    "split-com", "squarespace-com", "stitch-fix",
+    "sumo-logic", "symphony-retail", "synthesis-ai",
+    "textkernel", "torii-app", "trace-one",
+    "turbine-labs", "underdog-com", "unit-finance",
+    "unqork", "unstructured-io", "upside-com",
+    "vector-inc", "vendr", "verloop-io",
+    "virta-hlth", "vise-ai", "wave-hq",
+    "wavespace", "wellhub", "wunderkind",
+    "xata-io", "yellowcard", "yotpo-com",
+    "zefr", "zinc-co", "zipline",
+]
+
+# Big-tech / Fortune-500 companies on Workday (verified working)
+# Each entry is the tuple needed by fetch_workday(tenant_dict).
+WORKDAY_COMPANIES = [
+    {"name": "NVIDIA",     "tenant": "nvidia",     "host": "wd5",  "site": "NVIDIAExternalCareerSite"},
+    {"name": "Salesforce", "tenant": "salesforce", "host": "wd12", "site": "External_Career_Site"},
+    {"name": "Intel",      "tenant": "intel",      "host": "wd1",  "site": "External"},
+    {"name": "Adobe",      "tenant": "adobe",      "host": "wd5",  "site": "external_experienced"},
+    {"name": "Mastercard", "tenant": "mastercard", "host": "wd1",  "site": "CorporateCareers"},
+    {"name": "Boeing",     "tenant": "boeing",     "host": "wd1",  "site": "EXTERNAL_CAREERS"},
+    {"name": "Walmart",    "tenant": "walmart",    "host": "wd5",  "site": "WalmartExternal"},
+]
+
+
+# Companies confirmed to use Ashby job board API
+ASHBY_COMPANIES = [
+    "vercel", "linear", "posthog", "supabase", "replicate", "modal",
+    "resend", "trigger-dev", "inngest", "neon", "turso-tech", "planetscale",
+    "clerk", "stytch", "workos", "apryse",
+    "baseten", "browserbase", "cohere-ai", "elevenlabs",
+    "fixie-ai", "hebbia", "humanloop", "lancedb",
+    "mendable", "openai", "perplexity", "openai-safety",
+    "character-ai", "adept-ai", "inflection", "mistral-ai",
+    "together", "anyscale", "nomic", "weaviate",
+    "chroma", "qdrant", "pinecone-io", "milvus",
+    "mem0", "superagent", "langchain", "llamaindex",
+    "dify", "flowise", "crew-ai", "composio-dev",
+    "e2b", "api0", "phidata", "agentops",
+    "braintrust-data", "honeyhive", "traceloop",
+    "roboflow", "scale-ai", "labelbox-io", "aquarium-learning",
+    "predibase", "run-ai-io", "lightning", "determined",
+    "dstack", "beam-cloud", "salad-cloud", "vast-ai",
+]

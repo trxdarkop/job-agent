@@ -1,0 +1,36 @@
+{
+  "permissions": {
+    "allow": [
+      "Read(//c/Users/Nandu/Documents/AI/**)",
+      "Read(//c/Users/Nandu/**)",
+      "Bash(pip install *)",
+      "Bash(python *)",
+      "Bash(lsof -ti:8502)",
+      "Bash(xargs kill *)",
+      "PowerShell(Get-NetTCPConnection *)",
+      "Bash(python main.py dashboard)",
+      "Read(//tmp/**)",
+      "PowerShell(Stop-Process *)",
+      "Bash(curl -s http://localhost:8500/)",
+      "Bash(netstat -ano)",
+      "Bash(findstr \"LISTEN\")",
+      "Bash(findstr \"850\")",
+      "Bash(findstr \":8510\")",
+      "Bash(taskkill *)",
+      "Bash(nohup python *)",
+      "Bash(echo \"PID: $!\")",
+      "Bash(cp \"C:/Users/Nandu/Documents/job-agent/dashboard.py\" \"C:/Users/Nandu/Documents/AI/job-agent/dashboard.py\")",
+      "Bash(cp \"C:/Users/Nandu/Documents/job-agent/tracker.py\" \"C:/Users/Nandu/Documents/AI/job-agent/tracker.py\")",
+      "Bash(cp \"C:/Users/Nandu/Documents/job-agent/resume_tailor.py\" \"C:/Users/Nandu/Documents/AI/job-agent/resume_tailor.py\")",
+      "Bash(cp \"C:/Users/Nandu/Documents/job-agent/resume_matcher.py\" \"C:/Users/Nandu/Documents/AI/job-agent/resume_matcher.py\")",
+      "Bash(cp \"C:/Users/Nandu/Documents/job-agent/aggregator.py\" \"C:/Users/Nandu/Documents/AI/job-agent/aggregator.py\")",
+      "PowerShell(Invoke-Item *)",
+      "Bash(curl *)",
+      "Bash(del \"C:\\\\Users\\\\Nandu\\\\Documents\\\\AI\\\\job-agent\\\\.autoapply_profile_ready\")",
+      "Bash(powershell -NoProfile -Command \"Stop-Process -Id 26812 -Force\")",
+      "Bash(powershell -NoProfile -Command \"Stop-Process -Id 21980 -Force\")",
+      "Bash(awk '{print $5}')",
+      "Bash(powershell -NoProfile -Command \"Stop-Process -Id 17868 -Force\")"
+    ]
+  }
+}
