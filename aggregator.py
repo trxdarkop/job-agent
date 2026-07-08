@@ -1,23 +1,105 @@
 import logging
+import re
 
 from fetcher import fetch_all_sources
 from filter import apply_filters
 
 logger = logging.getLogger(__name__)
 
+# Match salary patterns commonly found in titles / descriptions:
+#   "$120,000 - $160,000"   "$120k - $160k"   "$120k+"   "120k-160k USD"
+_SAL_RANGE_FULL = re.compile(
+    r"\$?\s*(\d{2,3})[,]?(\d{3})\s*(?:-|–|—|to)\s*\$?\s*(\d{2,3})[,]?(\d{3})", re.I,
+)
+_SAL_RANGE_K = re.compile(
+    r"\$?\s*(\d{2,3}(?:\.\d)?)\s*k\s*(?:-|–|—|to)\s*\$?\s*(\d{2,3}(?:\.\d)?)\s*k", re.I,
+)
+_SAL_SINGLE_FULL = re.compile(r"\$\s*(\d{2,3})[,]?(\d{3})\b")
+_SAL_SINGLE_K = re.compile(r"\$\s*(\d{2,3}(?:\.\d)?)\s*k\b", re.I)
+
+
+def _extract_salary(text: str) -> tuple[int | None, int | None]:
+    """Pull a (min, max) salary in USD from free text. Returns (None, None) if no plausible range."""
+    if not text:
+        return (None, None)
+
+    m = _SAL_RANGE_FULL.search(text)
+    if m:
+        try:
+            lo = int(m.group(1) + m.group(2))
+            hi = int(m.group(3) + m.group(4))
+            if 20000 <= lo <= hi <= 1_000_000:
+                return (lo, hi)
+        except ValueError:
+            pass
+
+    m = _SAL_RANGE_K.search(text)
+    if m:
+        try:
+            lo = int(float(m.group(1)) * 1000)
+            hi = int(float(m.group(2)) * 1000)
+            if 20000 <= lo <= hi <= 1_000_000:
+                return (lo, hi)
+        except ValueError:
+            pass
+
+    # Fall back to single-value matches (used as both min and max).
+    m = _SAL_SINGLE_FULL.search(text)
+    if m:
+        try:
+            v = int(m.group(1) + m.group(2))
+            if 20000 <= v <= 1_000_000:
+                return (v, v)
+        except ValueError:
+            pass
+
+    m = _SAL_SINGLE_K.search(text)
+    if m:
+        try:
+            v = int(float(m.group(1)) * 1000)
+            if 20000 <= v <= 1_000_000:
+                return (v, v)
+        except ValueError:
+            pass
+
+    return (None, None)
+
+
+def _enrich_salary(jobs: list[dict]) -> None:
+    """In-place: fill salary_min/salary_max for jobs that don't already have them."""
+    for job in jobs:
+        if job.get("salary_min") and job.get("salary_max"):
+            continue
+        text = (job.get("title") or "") + " " + (job.get("description_snippet") or "")
+        lo, hi = _extract_salary(text)
+        if lo and hi:
+            job["salary_min"] = lo
+            job["salary_max"] = hi
+            job.setdefault("salary_currency", "USD")
+
 
 def _dedup(jobs: list[dict]) -> list[dict]:
     seen: set[tuple] = set()
     out = []
     for job in jobs:
-        key = (job["company"].lower(), job["title"].lower())
+        if int(job.get("is_vendor") or 0) == 1:
+            key = (
+                "vendor",
+                job.get("company", "").lower(),
+                job.get("title", "").lower(),
+                job.get("location", "").lower(),
+                job.get("client_hint", "").lower(),
+                job.get("apply_url", ""),
+            )
+        else:
+            key = (job["company"].lower(), job["title"].lower())
         if key not in seen:
             seen.add(key)
             out.append(job)
     return out
 
 
-def aggregate(max_results: int = 500, days: int = 14, per_company_cap: int = 25) -> tuple[list[dict], dict]:
+def aggregate(max_results: int = 1000, days: int = 14, per_company_cap: int = 40) -> tuple[list[dict], dict]:
     """
     Returns (jobs, meta) where meta has per-source counts and totals.
     jobs is sorted by posted_at desc, capped at max_results.
@@ -28,16 +110,21 @@ def aggregate(max_results: int = 500, days: int = 14, per_company_cap: int = 25)
     filtered = apply_filters(raw_jobs, days=days)
     logger.info("After filter: %d jobs", len(filtered))
 
-    deduped = _dedup(filtered)
-    logger.info("After dedup: %d jobs", len(deduped))
+    _enrich_salary(filtered)
 
-    sorted_jobs = sorted(deduped, key=lambda j: j["posted_at"], reverse=True)
+    # Sort newest-first BEFORE dedup so that, for a duplicate (company, title)
+    # pair, _dedup keeps the most recent posting rather than whichever the
+    # fetchers happened to return first.
+    sorted_jobs = sorted(filtered, key=lambda j: j["posted_at"], reverse=True)
+
+    deduped = _dedup(sorted_jobs)
+    logger.info("After dedup: %d jobs", len(deduped))
 
     # Cap per-company to keep variety; overflow filled in afterwards
     per_company: dict[str, int] = {}
     diverse: list[dict] = []
     overflow: list[dict] = []
-    for job in sorted_jobs:
+    for job in deduped:
         co = job["company"].lower()
         if per_company.get(co, 0) < per_company_cap:
             diverse.append(job)
@@ -50,9 +137,11 @@ def aggregate(max_results: int = 500, days: int = 14, per_company_cap: int = 25)
 
     # Count per source in final set
     final_counts: dict[str, int] = {}
+    vendor_count = 0
     for j in final:
         s = j["source"]
         final_counts[s] = final_counts.get(s, 0) + 1
+        vendor_count += 1 if int(j.get("is_vendor") or 0) == 1 else 0
 
     meta = {
         "raw_total": len(raw_jobs),
@@ -61,5 +150,6 @@ def aggregate(max_results: int = 500, days: int = 14, per_company_cap: int = 25)
         "deduped": len(deduped),
         "final": len(final),
         "final_counts": final_counts,
+        "vendor_count": vendor_count,
     }
     return final, meta

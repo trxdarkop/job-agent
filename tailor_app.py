@@ -13,7 +13,7 @@ load_dotenv()
 
 from tracker import get_all_jobs, init_db
 from resume_matcher import best_resume, load_resumes
-from resume_tailor import tailor_resume, text_to_docx
+from resume_tailor import tailor_resume
 from dashboard import (
     _inject_css,
     _source_badge,
@@ -140,41 +140,22 @@ for _, job in filtered.iterrows():
             if st.button("✨ Tailor", key=f"btn_{job_dict['id']}", use_container_width=True):
                 with st.spinner(f"Tailoring for {job_dict['title']} at {job_dict['company']}…"):
                     try:
-                        text = tailor_resume(job_dict, resumes[chosen_resume])
-                        st.session_state.tailor_cache[tailor_key] = text
+                        # tailor_resume returns (docx_bytes, filename) or None
+                        result = tailor_resume(job_dict, resumes[chosen_resume])
+                        if result:
+                            st.session_state.tailor_cache[tailor_key] = result
+                        else:
+                            st.error("Could not tailor — resume text extraction failed.")
                     except Exception as e:
                         st.error(f"Error: {e}")
 
         if tailor_key in st.session_state.tailor_cache:
-            tailored_text = st.session_state.tailor_cache[tailor_key]
-
-            with st.expander("Preview tailored resume", expanded=False):
-                st.text(tailored_text[:1500] + ("…" if len(tailored_text) > 1500 else ""))
-
-            safe_co = re.sub(r"[^\w]", "_", job_dict["company"])[:20]
-            safe_ti = re.sub(r"[^\w]", "_", job_dict["title"])[:20]
-            stem = f"resume_{safe_co}_{safe_ti}"
-
-            col_docx, col_txt = st.columns(2)
-            with col_docx:
-                try:
-                    docx_bytes = text_to_docx(tailored_text, job_dict)
-                    st.download_button(
-                        "⬇ Download DOCX",
-                        data=docx_bytes,
-                        file_name=f"{stem}.docx",
-                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                        key=f"docx_{job_dict['id']}",
-                        use_container_width=True,
-                    )
-                except Exception as e:
-                    st.warning(f"DOCX error: {e}")
-            with col_txt:
-                st.download_button(
-                    "⬇ Download TXT",
-                    data=tailored_text.encode("utf-8"),
-                    file_name=f"{stem}.txt",
-                    mime="text/plain",
-                    key=f"txt_{job_dict['id']}",
-                    use_container_width=True,
-                )
+            docx_bytes, suggested_name = st.session_state.tailor_cache[tailor_key]
+            st.download_button(
+                "⬇ Download tailored DOCX",
+                data=docx_bytes,
+                file_name=suggested_name,
+                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                key=f"docx_{job_dict['id']}",
+                use_container_width=True,
+            )

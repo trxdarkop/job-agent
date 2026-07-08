@@ -48,6 +48,12 @@ def init_db():
             ("work_type", "TEXT"),
             ("description_snippet", "TEXT"),
             ("first_seen", "TEXT"),  # Never updated after insert — for "tracked since" signal
+            ("salary_min", "INTEGER"),
+            ("salary_max", "INTEGER"),
+            ("salary_currency", "TEXT"),
+            ("is_vendor", "INTEGER DEFAULT 0"),
+            ("vendor_name", "TEXT"),
+            ("client_hint", "TEXT"),
         ]:
             try:
                 con.execute(f"ALTER TABLE applications ADD COLUMN {col} {coltype}")
@@ -61,38 +67,67 @@ def init_db():
         con.execute(
             "CREATE INDEX IF NOT EXISTS idx_applications_company ON applications(company)"
         )
+        con.execute(
+            "CREATE INDEX IF NOT EXISTS idx_applications_vendor ON applications(is_vendor, vendor_name)"
+        )
 
 
-def upsert_jobs(jobs: list[dict]):
+def upsert_jobs(jobs: list[dict]) -> list[dict]:
     """
     Insert new jobs (preserving user-edit fields like notes/status), and bump
-    last_update on duplicates so we can tell "is this company still posting this role?"
+    last_update on duplicates. Returns the list of jobs that were *new* (not
+    already in the DB) — caller can fire webhooks on these.
     """
     init_db()
     now = datetime.now(timezone.utc).isoformat()
+    newly_inserted: list[dict] = []
     with _conn() as con:
         for job in jobs:
             posted = job["posted_at"]
             if isinstance(posted, datetime):
                 posted = posted.isoformat()
-            con.execute("""
+            cur = con.execute("""
                 INSERT OR IGNORE INTO applications
                     (id, company, title, location, apply_url, posted_at, source,
                      last_update, experience_level, work_type, description_snippet,
-                     first_seen)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     first_seen, salary_min, salary_max, salary_currency,
+                     is_vendor, vendor_name, client_hint)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 job["id"], job["company"], job["title"], job["location"],
                 job["apply_url"], posted, job["source"], now,
                 job.get("experience_level", "Mid"), job.get("work_type", "Onsite"),
                 job.get("description_snippet", ""),
                 now,
+                job.get("salary_min"), job.get("salary_max"), job.get("salary_currency"),
+                int(job.get("is_vendor") or 0),
+                job.get("vendor_name", ""),
+                job.get("client_hint", ""),
             ))
+            # sqlite3 sets rowcount=1 only when the INSERT actually inserted a row.
+            if cur.rowcount == 1:
+                newly_inserted.append(job)
             # Always bump last_update — tells us the job is still actively listed
             con.execute(
-                "UPDATE applications SET last_update=? WHERE id=?",
-                (now, job["id"]),
+                """UPDATE applications
+                   SET last_update=?, is_vendor=?, vendor_name=?, client_hint=?
+                   WHERE id=?""",
+                (
+                    now,
+                    int(job.get("is_vendor") or 0),
+                    job.get("vendor_name", ""),
+                    job.get("client_hint", ""),
+                    job["id"],
+                ),
             )
+
+    if newly_inserted:
+        try:
+            from webhooks import notify_new_jobs
+            notify_new_jobs(newly_inserted)
+        except Exception:
+            pass  # webhooks must never break ingestion
+    return newly_inserted
 
 
 def set_status(job_id: str, status: str, notes: str = None):
@@ -344,6 +379,31 @@ def get_location_breakdown() -> dict[str, int]:
             "SELECT work_type, COUNT(*) as cnt FROM applications GROUP BY work_type ORDER BY cnt DESC"
         ).fetchall()
     return {(row["work_type"] or "Unknown"): row["cnt"] for row in rows}
+
+
+def get_salary_stats() -> dict:
+    """Salary distribution + per-source averages. Skips jobs without salary data."""
+    init_db()
+    with _conn() as con:
+        rows = con.execute(
+            """SELECT source, salary_min, salary_max
+               FROM applications
+               WHERE salary_min IS NOT NULL AND salary_max IS NOT NULL
+                 AND salary_min > 0 AND salary_max >= salary_min"""
+        ).fetchall()
+    midpoints: list[int] = []
+    by_source: dict[str, list[int]] = {}
+    for r in rows:
+        mid = (r["salary_min"] + r["salary_max"]) // 2
+        midpoints.append(mid)
+        by_source.setdefault(r["source"], []).append(mid)
+    source_avgs = {s: int(sum(v) / len(v)) for s, v in by_source.items() if v}
+    return {
+        "midpoints": sorted(midpoints),
+        "total_with_salary": len(midpoints),
+        "median": midpoints[len(midpoints) // 2] if midpoints else 0,
+        "by_source_avg": dict(sorted(source_avgs.items(), key=lambda x: -x[1])),
+    }
 
 
 def get_experience_breakdown() -> dict[str, int]:

@@ -83,9 +83,10 @@ def _normalize_company(name: str) -> str:
 
 def _fetch_one_year(company_norm: str, year: int) -> list:
     """Fetch a single year of LCA filings. Returns list of regex match tuples."""
-    url = f"https://h1bdata.info/index.php?em={company_norm}&year={year}"
+    # params= so company names with spaces/& are URL-encoded properly
+    url = "https://h1bdata.info/index.php"
     try:
-        resp = _SESSION.get(url, timeout=HTTP_TIMEOUT)
+        resp = _SESSION.get(url, params={"em": company_norm, "year": year}, timeout=HTTP_TIMEOUT)
         if resp.status_code != 200:
             return []
         return _ROW_RE.findall(resp.text)

@@ -30,7 +30,8 @@
       "Bash(powershell -NoProfile -Command \"Stop-Process -Id 26812 -Force\")",
       "Bash(powershell -NoProfile -Command \"Stop-Process -Id 21980 -Force\")",
       "Bash(awk '{print $5}')",
-      "Bash(powershell -NoProfile -Command \"Stop-Process -Id 17868 -Force\")"
+      "Bash(powershell -NoProfile -Command \"Stop-Process -Id 17868 -Force\")",
+      "Bash(powershell -NoProfile -Command \"Stop-Process -Id 23756 -Force\")"
     ]
   }
 }

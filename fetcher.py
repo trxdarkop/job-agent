@@ -3,17 +3,21 @@ import logging
 import os
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from sources import (
     ASHBY_COMPANIES,
     GREENHOUSE_COMPANIES,
     LEVER_COMPANIES,
+    SMARTRECRUITERS_COMPANIES,
+    WORKABLE_COMPANIES,
     WORKDAY_COMPANIES,
 )
+from vendor_utils import annotate_job_vendor
 
 try:
     from dotenv import load_dotenv
@@ -31,7 +35,27 @@ logger = logging.getLogger(__name__)
 
 SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": "JobAggregator/1.0 (personal job search tool)"})
+SESSION.mount("https://", HTTPAdapter(pool_connections=64, pool_maxsize=64))
+SESSION.mount("http://", HTTPAdapter(pool_connections=64, pool_maxsize=64))
 TIMEOUT = 12
+
+
+def _pmap(fn, items, workers: int = 8) -> list:
+    """Run fn over items in a small thread pool; flatten the list results."""
+    out: list = []
+    items = list(items)
+    if not items:
+        return out
+    with ThreadPoolExecutor(max_workers=min(workers, len(items))) as ex:
+        futures = [ex.submit(fn, item) for item in items]
+        for fut in as_completed(futures):
+            try:
+                result = fut.result()
+                if result:
+                    out.extend(result)
+            except Exception as e:
+                logger.debug("parallel subtask: %s", e)
+    return out
 
 BLOCKED_DOMAINS = {"linkedin.com", "indeed.com", "glassdoor.com", "ziprecruiter.com"}
 
@@ -84,6 +108,36 @@ def _infer_work_type(location: str, is_remote_flag: bool = False) -> str:
     if loc.strip() in ("", "worldwide", "global"):
         return "Remote"
     return "Onsite"
+
+
+def _parse_datetime(value: str | int | float | None) -> datetime:
+    if not value:
+        return datetime.now(timezone.utc)
+    if isinstance(value, (int, float)):
+        try:
+            return datetime.fromtimestamp(int(value), tz=timezone.utc)
+        except Exception:
+            return datetime.now(timezone.utc)
+    raw = str(value).strip()
+    if not raw:
+        return datetime.now(timezone.utc)
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except Exception:
+        pass
+    try:
+        return parsedate_to_datetime(raw)
+    except Exception:
+        return datetime.now(timezone.utc)
+
+
+def _location_from_parts(*parts: str) -> str:
+    cleaned = []
+    for part in parts:
+        part = str(part or "").strip()
+        if part and part not in cleaned:
+            cleaned.append(part)
+    return ", ".join(cleaned)
 
 
 def fetch_greenhouse(slug: str) -> list[dict]:
@@ -286,10 +340,11 @@ def fetch_remoteok() -> list[dict]:
     return results
 
 
-def fetch_adzuna(pages: int = 5, days: int = 14) -> list[dict]:
+def fetch_adzuna(pages: int = 2, days: int = 14) -> list[dict]:
     """
     Pulls jobs from Adzuna US job API. Requires ADZUNA_APP_ID and ADZUNA_APP_KEY in .env
     Free tier: 250 requests/day. Register at https://developer.adzuna.com/
+    Requests run in parallel (role × page combos); results deduped afterwards.
     """
     if not ADZUNA_APP_ID or not ADZUNA_APP_KEY:
         return []
@@ -303,68 +358,74 @@ def fetch_adzuna(pages: int = 5, days: int = 14) -> list[dict]:
         "data engineer", "staff engineer", "senior software engineer",
     ]
 
+    def _one(role_page: tuple[str, int]) -> list[dict]:
+        role, page = role_page
+        url = f"https://api.adzuna.com/v1/api/jobs/us/search/{page}"
+        params = {
+            "app_id": ADZUNA_APP_ID,
+            "app_key": ADZUNA_APP_KEY,
+            "what": role,
+            "what_and": "1",
+            "content-type": "application/json",
+            "results_per_page": 50,
+            "max_days_old": days,
+        }
+        try:
+            resp = SESSION.get(url, params=params, timeout=TIMEOUT)
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception as e:
+            logger.debug("Adzuna page %d '%s': %s", page, role, e)
+            return []
+
+        out = []
+        for job in data.get("results", []):
+            job_id = str(job.get("id", ""))
+            apply_url = job.get("redirect_url", "")
+            if not job_id or not _is_valid_url(apply_url):
+                continue
+
+            created_raw = job.get("created", "")
+            try:
+                posted_at = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
+            except Exception:
+                posted_at = datetime.now(timezone.utc)
+
+            location_obj = job.get("location", {})
+            if isinstance(location_obj, dict):
+                areas = location_obj.get("area", [])
+                location = areas[-1] if areas else ""
+            else:
+                location = str(location_obj)
+
+            company = job.get("company", {}).get("display_name", "")
+            title = job.get("title", "")
+
+            out.append({
+                "id": _make_id("adzuna", company, job_id),
+                "source": "adzuna",
+                "company": company,
+                "title": title,
+                "location": location,
+                "posted_at": posted_at,
+                "apply_url": apply_url,
+                "description_snippet": _snippet(job.get("description", "")),
+                "experience_level": _infer_experience(title),
+                "work_type": _infer_work_type(location),
+            })
+        return out
+
+    combos = [(role, page) for role in roles for page in range(1, pages + 1)]
+    raw = _pmap(_one, combos, workers=8)
+
+    # Dedup by Adzuna job id (same posting can match several role queries)
     results: list[dict] = []
     seen_ids: set[str] = set()
-
-    for role in roles:
-        for page in range(1, pages + 1):
-            url = f"https://api.adzuna.com/v1/api/jobs/us/search/{page}"
-            params = {
-                "app_id": ADZUNA_APP_ID,
-                "app_key": ADZUNA_APP_KEY,
-                "what": role,
-                "what_and": "1",
-                "content-type": "application/json",
-                "results_per_page": 50,
-                "max_days_old": days,
-            }
-            try:
-                resp = SESSION.get(url, params=params, timeout=TIMEOUT)
-                resp.raise_for_status()
-                data = resp.json()
-            except Exception as e:
-                logger.debug("Adzuna page %d '%s': %s", page, role, e)
-                break
-
-            for job in data.get("results", []):
-                job_id = str(job.get("id", ""))
-                if job_id in seen_ids:
-                    continue
-                seen_ids.add(job_id)
-
-                apply_url = job.get("redirect_url", "")
-                if not _is_valid_url(apply_url):
-                    continue
-
-                created_raw = job.get("created", "")
-                try:
-                    posted_at = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
-                except Exception:
-                    posted_at = datetime.now(timezone.utc)
-
-                location_obj = job.get("location", {})
-                if isinstance(location_obj, dict):
-                    areas = location_obj.get("area", [])
-                    location = areas[-1] if areas else ""
-                else:
-                    location = str(location_obj)
-
-                company = job.get("company", {}).get("display_name", "")
-                title = job.get("title", "")
-
-                results.append({
-                    "id": _make_id("adzuna", company, job_id),
-                    "source": "adzuna",
-                    "company": company,
-                    "title": title,
-                    "location": location,
-                    "posted_at": posted_at,
-                    "apply_url": apply_url,
-                    "description_snippet": _snippet(job.get("description", "")),
-                    "experience_level": _infer_experience(title),
-                    "work_type": _infer_work_type(location),
-                })
-
+    for job in raw:
+        if job["id"] in seen_ids:
+            continue
+        seen_ids.add(job["id"])
+        results.append(job)
     return results
 
 
@@ -432,9 +493,8 @@ def fetch_weworkremotely() -> list[dict]:
 
 
 def fetch_themuse() -> list[dict]:
-    """Fetch jobs from The Muse API (free, no auth required)."""
+    """Fetch jobs from The Muse API (free, no auth required). Pages fetched in parallel."""
     base_url = "https://www.themuse.com/api/public/jobs"
-    results = []
 
     # Query remote and US-based jobs across multiple pages
     params_sets = []
@@ -445,14 +505,15 @@ def fetch_themuse() -> list[dict]:
         for page in range(1, 4):
             params_sets.append({"page": page, "category": cat})
 
-    for params in params_sets:
+    def _one(params: dict) -> list[dict]:
+        results = []
         try:
             resp = SESSION.get(base_url, params=params, timeout=TIMEOUT)
             resp.raise_for_status()
             data = resp.json()
         except Exception as e:
             logger.debug("The Muse page %s: %s", params.get("page"), e)
-            continue
+            return []
 
         for job in data.get("results", []):
             refs = job.get("refs", {})
@@ -489,8 +550,18 @@ def fetch_themuse() -> list[dict]:
                 "experience_level": _infer_experience(title),
                 "work_type": _infer_work_type(location, is_remote_flag=is_remote),
             })
+        return results
 
-    return results
+    raw = _pmap(_one, params_sets, workers=8)
+    # Dedup — the same job can appear under several location/category queries
+    out: list[dict] = []
+    seen: set[str] = set()
+    for job in raw:
+        if job["id"] in seen:
+            continue
+        seen.add(job["id"])
+        out.append(job)
+    return out
 
 
 def fetch_usajobs() -> list[dict]:
@@ -504,10 +575,10 @@ def fetch_usajobs() -> list[dict]:
         "machine learning engineer", "python developer",
     ]
 
-    results = []
     base_url = "https://data.usajobs.gov/api/search"
 
-    for role in roles:
+    def _one(role: str) -> list[dict]:
+        results = []
         params = {
             "Keyword": role,
             "ResultsPerPage": 25,
@@ -525,7 +596,7 @@ def fetch_usajobs() -> list[dict]:
             data = resp.json()
         except Exception as e:
             logger.debug("USAJobs '%s': %s", role, e)
-            continue
+            return []
 
         search_result = data.get("SearchResult", {})
         for item in search_result.get("SearchResultItems", []):
@@ -566,8 +637,17 @@ def fetch_usajobs() -> list[dict]:
                 "experience_level": _infer_experience(title),
                 "work_type": _infer_work_type(location),
             })
+        return results
 
-    return results
+    raw = _pmap(_one, roles, workers=8)
+    out: list[dict] = []
+    seen: set[str] = set()
+    for job in raw:
+        if job["id"] in seen:
+            continue
+        seen.add(job["id"])
+        out.append(job)
+    return out
 
 
 def fetch_amazon() -> list[dict]:
@@ -698,12 +778,12 @@ def fetch_workday(tenant: dict) -> list[dict]:
                 if "today" in posted_raw or "just" in posted_raw:
                     pass  # already now
                 elif "yesterday" in posted_raw:
-                    posted_at = posted_at - timedelta_days(1)
+                    posted_at = posted_at - timedelta(days=1)
                 else:
                     import re as _re
                     m = _re.search(r"(\d+)\s*\+?\s*day", posted_raw)
                     if m:
-                        posted_at = posted_at - timedelta_days(int(m.group(1)))
+                        posted_at = posted_at - timedelta(days=int(m.group(1)))
             except Exception:
                 pass
 
@@ -730,10 +810,315 @@ def fetch_workday(tenant: dict) -> list[dict]:
     return results
 
 
-def timedelta_days(n):
-    """Helper because we already imported datetime+timezone but not timedelta."""
-    from datetime import timedelta
-    return timedelta(days=n)
+def fetch_workable(slug: str) -> list[dict]:
+    """Fetch public postings from a Workable-hosted career board."""
+    url = f"https://apply.workable.com/api/v3/accounts/{slug}/jobs"
+    try:
+        resp = SESSION.get(url, params={"state": "published"}, timeout=TIMEOUT)
+        if resp.status_code in (403, 404):
+            return []
+        resp.raise_for_status()
+        data = resp.json()
+    except Exception as e:
+        logger.debug("Workable %s: %s", slug, e)
+        return []
+
+    jobs = data.get("jobs") or data.get("results") or []
+    if not isinstance(jobs, list):
+        return []
+
+    results = []
+    for job in jobs:
+        shortcode = str(job.get("shortcode") or job.get("id") or "")
+        if not shortcode:
+            continue
+
+        apply_url = (
+            job.get("application_url")
+            or job.get("applicationUrl")
+            or job.get("url")
+            or f"https://apply.workable.com/{slug}/j/{shortcode}/"
+        )
+        if not _is_valid_url(apply_url):
+            continue
+
+        title = job.get("title") or job.get("full_title") or ""
+        company_obj = job.get("account") if isinstance(job.get("account"), dict) else {}
+        company = (
+            job.get("account_name")
+            or company_obj.get("name")
+            or slug.replace("-", " ").title()
+        )
+
+        location_parts = []
+        for loc in job.get("locations", []) or []:
+            if isinstance(loc, dict):
+                location_parts.append(
+                    _location_from_parts(
+                        loc.get("city"),
+                        loc.get("region"),
+                        loc.get("country"),
+                    ) or loc.get("name", "")
+                )
+            elif isinstance(loc, str):
+                location_parts.append(loc)
+        if not location_parts and isinstance(job.get("location"), dict):
+            loc = job.get("location") or {}
+            location_parts.append(
+                _location_from_parts(loc.get("city"), loc.get("region"), loc.get("country"))
+                or loc.get("name", "")
+            )
+        elif not location_parts and job.get("location"):
+            location_parts.append(str(job.get("location")))
+        location = "; ".join(filter(None, location_parts))
+        is_remote = bool(job.get("remote") or job.get("telecommuting"))
+
+        results.append({
+            "id": _make_id("workable", company, shortcode),
+            "source": "workable",
+            "company": company,
+            "title": title,
+            "location": location or ("Remote" if is_remote else ""),
+            "posted_at": _parse_datetime(
+                job.get("published_on")
+                or job.get("published")
+                or job.get("created_at")
+                or job.get("updated_at")
+            ),
+            "apply_url": apply_url,
+            "description_snippet": _snippet(
+                job.get("description")
+                or job.get("full_description")
+                or job.get("requirements", "")
+            ),
+            "experience_level": _infer_experience(title),
+            "work_type": _infer_work_type(location, is_remote_flag=is_remote),
+        })
+    return results
+
+
+def fetch_smartrecruiters(company: dict) -> list[dict]:
+    """Fetch public postings from SmartRecruiters company boards."""
+    display_name = company["name"]
+    company_id = company["id"]
+    base_url = f"https://api.smartrecruiters.com/v1/companies/{company_id}/postings"
+    results = []
+
+    for offset in range(0, 300, 100):
+        try:
+            resp = SESSION.get(
+                base_url,
+                params={"limit": 100, "offset": offset},
+                timeout=TIMEOUT,
+                headers={"Accept": "application/json"},
+            )
+            if resp.status_code in (403, 404):
+                return results
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception as e:
+            logger.debug("SmartRecruiters %s offset=%d: %s", company_id, offset, e)
+            return results
+
+        postings = data.get("content") or data.get("jobs") or []
+        if not postings:
+            break
+
+        for job in postings:
+            job_id = str(job.get("id") or job.get("uuid") or job.get("ref") or "")
+            if not job_id:
+                continue
+            # "ref" is the API endpoint URL — not a browseable page.
+            # Always construct the canonical job-page URL directly.
+            apply_url = (
+                job.get("applyUrl")
+                or f"https://jobs.smartrecruiters.com/{company_id}/{job_id}"
+            )
+            if not _is_valid_url(apply_url):
+                continue
+
+            loc = job.get("location") if isinstance(job.get("location"), dict) else {}
+            location = _location_from_parts(
+                loc.get("city"),
+                loc.get("region"),
+                loc.get("country"),
+            )
+            if not location and job.get("location"):
+                location = str(job.get("location"))
+            title = job.get("name") or job.get("title") or ""
+            company_obj = job.get("company") if isinstance(job.get("company"), dict) else {}
+            company_name = company_obj.get("name") or display_name
+            job_ad = job.get("jobAd") if isinstance(job.get("jobAd"), dict) else {}
+            sections = job_ad.get("sections") if isinstance(job_ad.get("sections"), dict) else {}
+            description_obj = (
+                sections.get("jobDescription")
+                if isinstance(sections.get("jobDescription"), dict)
+                else {}
+            )
+
+            results.append({
+                "id": _make_id("smartrecruiters", company_name, job_id),
+                "source": "smartrecruiters",
+                "company": company_name,
+                "title": title,
+                "location": location,
+                "posted_at": _parse_datetime(
+                    job.get("releasedDate") or job.get("createdOn") or job.get("updatedOn")
+                ),
+                "apply_url": apply_url,
+                "description_snippet": _snippet(description_obj.get("text", "")),
+                "experience_level": _infer_experience(title),
+                "work_type": _infer_work_type(location),
+            })
+
+        if len(postings) < 100:
+            break
+
+    return results
+
+
+def fetch_remotive() -> list[dict]:
+    """Fetch software/data/cloud jobs from Remotive's public remote-jobs API."""
+    url = "https://remotive.com/api/remote-jobs"
+    categories = ["software-dev", "devops", "qa", "data", "product"]
+    results = []
+    seen_ids: set[str] = set()
+
+    for category in categories:
+        try:
+            resp = SESSION.get(url, params={"category": category}, timeout=TIMEOUT)
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception as e:
+            logger.debug("Remotive %s: %s", category, e)
+            continue
+
+        for job in data.get("jobs", []) or []:
+            job_id = str(job.get("id") or job.get("url") or "")
+            if not job_id or job_id in seen_ids:
+                continue
+            seen_ids.add(job_id)
+
+            apply_url = job.get("url") or ""
+            if not _is_valid_url(apply_url):
+                continue
+
+            title = job.get("title") or ""
+            company = job.get("company_name") or ""
+            location = job.get("candidate_required_location") or "Remote"
+
+            results.append({
+                "id": _make_id("remotive", company, job_id),
+                "source": "remotive",
+                "company": company,
+                "title": title,
+                "location": location,
+                "posted_at": _parse_datetime(job.get("publication_date")),
+                "apply_url": apply_url,
+                "description_snippet": _snippet(job.get("description", "")),
+                "experience_level": _infer_experience(title),
+                "work_type": "Remote",
+            })
+    return results
+
+
+def fetch_himalayas(days: int = 14) -> list[dict]:
+    """Fetch recent remote-first postings from Himalayas' public jobs API. Parallel queries."""
+    url = "https://himalayas.app/jobs/api"
+    queries = [
+        "software engineer", "full stack developer", "backend developer",
+        "frontend developer", "java developer", "python developer",
+        "react developer", "devops engineer", "data engineer",
+    ]
+
+    def _one(query_offset: tuple[str, int]) -> list[dict]:
+        query, offset = query_offset
+        results = []
+        try:
+            resp = SESSION.get(
+                url,
+                params={"query": query, "limit": 50, "offset": offset},
+                timeout=TIMEOUT,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception as e:
+            logger.debug("Himalayas %s offset=%d: %s", query, offset, e)
+            return []
+
+        jobs = data.get("jobs") or data.get("results") or []
+        for job in jobs:
+                job_id = str(
+                    job.get("id")
+                    or job.get("slug")
+                    or job.get("url")
+                    or job.get("applicationLink")
+                    or ""
+                )
+                if not job_id:
+                    continue
+
+                apply_url = (
+                    job.get("applicationLink")
+                    or job.get("applyUrl")
+                    or job.get("url")
+                    or job.get("jobUrl")
+                    or ""
+                )
+                if not _is_valid_url(apply_url):
+                    continue
+
+                company_obj = job.get("company") if isinstance(job.get("company"), dict) else {}
+                company = (
+                    job.get("companyName")
+                    or company_obj.get("name")
+                    or job.get("company")
+                    or ""
+                )
+                title = job.get("title") or job.get("name") or ""
+
+                loc_parts = []
+                for loc in job.get("locations", []) or job.get("regions", []) or []:
+                    if isinstance(loc, dict):
+                        loc_parts.append(loc.get("name") or loc.get("title") or "")
+                    else:
+                        loc_parts.append(str(loc))
+                location = "; ".join(filter(None, loc_parts)) or job.get("location") or "Remote"
+                is_remote = bool(job.get("remote", True))
+
+                results.append({
+                    "id": _make_id("himalayas", str(company), job_id),
+                    "source": "himalayas",
+                    "company": str(company),
+                    "title": title,
+                    "location": str(location),
+                    "posted_at": _parse_datetime(
+                        job.get("pubDate")
+                        or job.get("publishedAt")
+                        or job.get("createdAt")
+                        or job.get("date")
+                    ),
+                    "apply_url": apply_url,
+                    "description_snippet": _snippet(
+                        job.get("description")
+                        or job.get("descriptionHtml")
+                        or job.get("content", "")
+                    ),
+                    "experience_level": _infer_experience(title),
+                    "work_type": _infer_work_type(str(location), is_remote_flag=is_remote),
+                })
+        return results
+
+    combos = [(q, off) for q in queries for off in range(0, 200, 50)]
+    raw = _pmap(_one, combos, workers=8)
+    out: list[dict] = []
+    seen: set[str] = set()
+    for job in raw:
+        if job["id"] in seen:
+            continue
+        seen.add(job["id"])
+        out.append(job)
+    return out
 
 
 def fetch_jobspy(site: str) -> list[dict]:
@@ -801,8 +1186,124 @@ def fetch_jobspy(site: str) -> list[dict]:
     return results
 
 
-def fetch_all_sources(max_workers: int = 10, days: int = 5) -> tuple[list[dict], dict[str, int]]:
-    """Fetch from all ATS sources in parallel. Returns (jobs, counts_per_source)."""
+def fetch_arbeitnow() -> list[dict]:
+    """Arbeitnow public API — global + remote, no auth. https://arbeitnow.com/api/job-board-api"""
+    url = "https://www.arbeitnow.com/api/job-board-api"
+    results: list[dict] = []
+    # API is paginated via ?page=N
+    for page in range(1, 4):
+        try:
+            resp = SESSION.get(url, params={"page": page}, timeout=TIMEOUT)
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception as e:
+            logger.debug("Arbeitnow page %s: %s", page, e)
+            break
+
+        items = data.get("data", []) or []
+        if not items:
+            break
+        for job in items:
+            apply_url = job.get("url") or ""
+            if not _is_valid_url(apply_url):
+                continue
+            created = job.get("created_at")
+            posted_at = datetime.now(timezone.utc)
+            try:
+                # API gives a unix timestamp in `created_at` (integer)
+                if isinstance(created, (int, float)):
+                    posted_at = datetime.fromtimestamp(int(created), tz=timezone.utc)
+                elif isinstance(created, str) and created:
+                    posted_at = datetime.fromisoformat(created.replace("Z", "+00:00"))
+            except Exception:
+                pass
+
+            title = job.get("title") or ""
+            company = job.get("company_name") or ""
+            location = job.get("location") or ""
+            is_remote = bool(job.get("remote", False))
+
+            results.append({
+                "id": _make_id("arbeitnow", company, job.get("slug") or apply_url),
+                "source": "arbeitnow",
+                "company": company,
+                "title": title,
+                "location": location or ("Remote" if is_remote else ""),
+                "posted_at": posted_at,
+                "apply_url": apply_url,
+                "description_snippet": _snippet(job.get("description", "")),
+                "experience_level": _infer_experience(title),
+                "work_type": _infer_work_type(location, is_remote_flag=is_remote),
+            })
+    return results
+
+
+def fetch_jobicy() -> list[dict]:
+    """Jobicy public API — remote jobs, no auth. https://jobicy.com/api/v2/remote-jobs"""
+    url = "https://jobicy.com/api/v2/remote-jobs"
+    results: list[dict] = []
+    # The API accepts count + industry filters; pull the recent batch.
+    for industry in ["dev", "engineering", "data-science", "it"]:
+        try:
+            resp = SESSION.get(url, params={"count": 50, "industry": industry}, timeout=TIMEOUT)
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception as e:
+            logger.debug("Jobicy %s: %s", industry, e)
+            continue
+        for job in data.get("jobs", []) or []:
+            apply_url = job.get("url") or ""
+            if not _is_valid_url(apply_url):
+                continue
+            pub = job.get("pubDate") or ""
+            posted_at = datetime.now(timezone.utc)
+            try:
+                if pub:
+                    posted_at = datetime.fromisoformat(pub.replace("Z", "+00:00"))
+            except Exception:
+                pass
+
+            title = job.get("jobTitle") or ""
+            company = job.get("companyName") or ""
+            geo = job.get("jobGeo") or ""
+
+            results.append({
+                "id": _make_id("jobicy", company, str(job.get("id", apply_url))),
+                "source": "jobicy",
+                "company": company,
+                "title": title,
+                "location": geo or "Remote",
+                "posted_at": posted_at,
+                "apply_url": apply_url,
+                "description_snippet": _snippet(job.get("jobExcerpt") or job.get("jobDescription", "")),
+                "experience_level": _infer_experience(title),
+                "work_type": "Remote",  # Jobicy is remote-only
+                # Jobicy returns salary as integer min/max — pass through for salary pipeline
+                "salary_min": _coerce_int(job.get("annualSalaryMin")),
+                "salary_max": _coerce_int(job.get("annualSalaryMax")),
+                "salary_currency": job.get("salaryCurrency") or "USD",
+            })
+    return results
+
+
+def _coerce_int(v) -> int | None:
+    try:
+        n = int(v)
+        return n if n > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def fetch_all_sources(max_workers: int = 32, days: int = 5) -> tuple[list[dict], dict[str, int]]:
+    """
+    Fetch from all ATS sources in parallel. Returns (jobs, counts_per_source).
+
+    Note: JobSpy scrapers (LinkedIn / Indeed / Glassdoor / ZipRecruiter / Google)
+    are intentionally NOT scheduled here — those sites block scraping AND their
+    URLs are on BLOCKED_DOMAINS, so every result was being discarded anyway.
+    Dropping them cuts 30-120s off each fetch. fetch_jobspy() remains callable
+    manually if that ever changes.
+    """
     tasks = []
     for slug in GREENHOUSE_COMPANIES:
         tasks.append(("greenhouse", slug))
@@ -812,20 +1313,27 @@ def fetch_all_sources(max_workers: int = 10, days: int = 5) -> tuple[list[dict],
         tasks.append(("ashby", slug))
     for tenant in WORKDAY_COMPANIES:
         tasks.append(("workday", tenant))
+    for slug in WORKABLE_COMPANIES:
+        tasks.append(("workable", slug))
+    for company in SMARTRECRUITERS_COMPANIES:
+        tasks.append(("smartrecruiters", company))
     tasks.append(("amazon", None))
     tasks.append(("remoteok", None))
     tasks.append(("adzuna", None))
     tasks.append(("weworkremotely", None))
     tasks.append(("themuse", None))
     tasks.append(("usajobs", None))
-    for site in ["linkedin", "indeed", "glassdoor", "zip_recruiter", "google"]:
-        tasks.append(("jobspy", site))
+    tasks.append(("arbeitnow", None))
+    tasks.append(("jobicy", None))
+    tasks.append(("remotive", None))
+    tasks.append(("himalayas", None))
 
     all_jobs: list[dict] = []
     counts: dict[str, int] = {
-        "greenhouse": 0, "lever": 0, "ashby": 0, "workday": 0, "amazon": 0,
+        "greenhouse": 0, "lever": 0, "ashby": 0, "workday": 0,
+        "workable": 0, "smartrecruiters": 0, "amazon": 0,
         "remoteok": 0, "adzuna": 0, "weworkremotely": 0, "themuse": 0, "usajobs": 0,
-        "linkedin": 0, "indeed": 0, "glassdoor": 0, "zip_recruiter": 0, "google": 0,
+        "arbeitnow": 0, "jobicy": 0, "remotive": 0, "himalayas": 0,
     }
 
     def _run(task):
@@ -838,6 +1346,10 @@ def fetch_all_sources(max_workers: int = 10, days: int = 5) -> tuple[list[dict],
             return source, fetch_ashby(slug)
         elif source == "workday":
             return source, fetch_workday(slug)  # slug here is the tenant dict
+        elif source == "workable":
+            return source, fetch_workable(slug)
+        elif source == "smartrecruiters":
+            return source, fetch_smartrecruiters(slug)
         elif source == "amazon":
             return source, fetch_amazon()
         elif source == "remoteok":
@@ -850,8 +1362,14 @@ def fetch_all_sources(max_workers: int = 10, days: int = 5) -> tuple[list[dict],
             return source, fetch_themuse()
         elif source == "usajobs":
             return source, fetch_usajobs()
-        elif source == "jobspy":
-            return slug, fetch_jobspy(slug)
+        elif source == "arbeitnow":
+            return source, fetch_arbeitnow()
+        elif source == "jobicy":
+            return source, fetch_jobicy()
+        elif source == "remotive":
+            return source, fetch_remotive()
+        elif source == "himalayas":
+            return source, fetch_himalayas(days=days)
         else:
             return source, []
 
@@ -860,7 +1378,7 @@ def fetch_all_sources(max_workers: int = 10, days: int = 5) -> tuple[list[dict],
         for fut in as_completed(futures):
             try:
                 source, jobs = fut.result()
-                all_jobs.extend(jobs)
+                all_jobs.extend(annotate_job_vendor(job) for job in jobs)
                 if source in counts:
                     counts[source] += len(jobs)
             except Exception as e:
