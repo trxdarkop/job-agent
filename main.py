@@ -54,7 +54,10 @@ def cmd_fetch(args):
     print("-" * 105)
     for i, job in enumerate(jobs[:30], 1):
         posted = _rel_time(job.get("posted_at"))
-        print(f"{i:<4} {job['company'][:19]:<20} {job['title'][:39]:<40} {job['location'][:24]:<25} {posted}")
+        company = (job.get("company") or "")[:19]
+        title = (job.get("title") or "")[:39]
+        location = (job.get("location") or "")[:24]
+        print(f"{i:<4} {company:<20} {title:<40} {location:<25} {posted}")
     if len(jobs) > 30:
         print(f"  … and {len(jobs) - 30} more. Open the dashboard to see all.")
 

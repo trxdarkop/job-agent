@@ -22,6 +22,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
 # ── Config ────────────────────────────────────────────────────────────────────
 
 CHROME_EXE        = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
@@ -29,7 +35,7 @@ CHROME_EXE        = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
 AUTOAPPLY_DIR     = os.path.expandvars(r"%LOCALAPPDATA%\GoogleAutoApply")
 DEBUG_PORT        = 9222
 STEP_DELAY        = 1.2
-SIMPLIFY_WAIT     = 35
+RESUME_PARSE_WAIT = 4   # seconds to let the site parse an uploaded resume
 FIRST_RUN_FLAG    = Path(__file__).parent / ".autoapply_profile_ready"
 
 PROFILE = {
@@ -45,7 +51,9 @@ PROFILE = {
     "zip":          "78727",
     "country":      "United States",
     "linkedin":     "https://www.linkedin.com/in/nandu-m-9827a9307",
-    "password":     "!Aa9048179782",
+    # Account password for ATS portals — set AUTOAPPLY_PASSWORD in .env.
+    # Never hardcode it here: this file is committed to git.
+    "password":     os.environ.get("AUTOAPPLY_PASSWORD", ""),
     "sponsorship":  "No",
     "work_auth":    "Yes",
     "gender":       "Male",
@@ -92,45 +100,24 @@ FIRST_RUN_FLAG    = Path(__file__).parent / ".autoapply_profile_ready"
 
 def launch_chrome_with_debug():
     """
-    Opens a dedicated 'AutoApply' Chrome profile in a NEW window alongside
-    your existing Chrome. Your main tabs are never touched.
-
-    First run: user installs Simplify + logs in (one time only).
-    Every run after: Simplify already there, no setup needed.
+    Opens a dedicated 'AutoApply' Chrome profile alongside your existing Chrome.
+    Uses pure Playwright form-filling — no extensions required.
     """
     if is_debug_port_open():
         print(f"✅ AutoApply Chrome already running — connecting.")
         return
 
-    first_time = not FIRST_RUN_FLAG.exists()
-
     os.makedirs(AUTOAPPLY_DIR, exist_ok=True)
     cmd = [
         CHROME_EXE,
         f"--remote-debugging-port={DEBUG_PORT}",
-        f"--user-data-dir={AUTOAPPLY_DIR}",   # separate process — binds debug port cleanly
+        f"--user-data-dir={AUTOAPPLY_DIR}",
         "--no-first-run",
         "--no-default-browser-check",
         "--start-maximized",
     ]
     subprocess.Popen(cmd)
-
-    if first_time:
-        print("\n" + "━"*60)
-        print("🆕 FIRST-TIME SETUP (one time only, 2 minutes)")
-        print("   A new Chrome window just opened — this is your AutoApply profile.")
-        print()
-        print("   Please do this now:")
-        print("   1. Go to chrome.google.com/webstore")
-        print("   2. Install 'Simplify: Job Application Autofill'")
-        print("   3. Log into Simplify with your account")
-        print("   4. Come back here and press Enter when done")
-        print("━"*60)
-        input(">>> ")
-        FIRST_RUN_FLAG.touch()
-        print("✅ Setup saved — Simplify will be ready on every future run.")
-    else:
-        print("✅ AutoApply Chrome opened — Simplify already logged in.")
+    print("✅ AutoApply Chrome opened.")
 
     # Wait for Chrome debug port to be ready
     print("   Waiting for Chrome to be ready…", end="")
@@ -157,6 +144,8 @@ def detect_site(url: str) -> str:
         return "ashby"
     if "amazon.jobs" in url:
         return "amazon"
+    if "jobs.smartrecruiters.com" in url or "smartrecruiters.com" in url:
+        return "smartrecruiters"
     return "generic"
 
 
@@ -582,7 +571,7 @@ class AutoApplyAgent:
             if fi:
                 fi.set_input_files(str(resume_path))
                 print(f"  📎 Uploaded: {name} ({int(score*100)}% match)")
-                time.sleep(SIMPLIFY_WAIT)  # let Simplify/autofill parse it
+                time.sleep(RESUME_PARSE_WAIT)  # let the site parse the uploaded file
                 return True
         except Exception as e:
             print(f"  ⚠ Resume upload error: {e}")
@@ -602,8 +591,11 @@ class AutoApplyAgent:
             "button:has-text('Apply with Resume')",
             "a[data-automation-id='applyBtn']",
             "button[data-automation-id='applyBtn']",
-            "a:has-text('Apply')",
+            # SmartRecruiters
+            "button:has-text('I\\'m interested')",
+            "a:has-text('I\\'m interested')",
             "button:has-text('Apply')",
+            "a:has-text('Apply')",
         ]:
             try:
                 el = page.wait_for_selector(selector, timeout=3000, state="visible")
@@ -765,6 +757,75 @@ class AutoApplyAgent:
         ans = self._ask("Can't find submit — did you submit it? (Enter=yes / 'skip')")
         return "skip" not in ans.lower()
 
+    # ── SmartRecruiters ───────────────────────────────────────────────────────
+
+    def _apply_smartrecruiters(self, page, job: dict):
+        print("  🟠 SmartRecruiters flow")
+        page.wait_for_load_state("networkidle", timeout=10000)
+
+        # Click "I'm interested" / "Apply Now"
+        if not self._click_apply_button(page):
+            print("  ⚠ No apply button found — may already be on form")
+        time.sleep(2)
+        page.wait_for_load_state("networkidle", timeout=8000)
+
+        # SR shows a sign-in/create-account modal — prefer "Continue as guest" or create account
+        for sel in [
+            "button:has-text('Continue as guest')",
+            "a:has-text('Continue as guest')",
+            "button:has-text('Apply without account')",
+        ]:
+            if self._click(page, sel, timeout=3000):
+                print("  → Continuing as guest")
+                time.sleep(1)
+                page.wait_for_load_state("networkidle", timeout=8000)
+                break
+        else:
+            # No guest option — sign in or create account with email
+            content = page.content().lower()
+            if "create" in content or "sign" in content or "log in" in content:
+                self._handle_account_creation(page)
+                page.wait_for_load_state("networkidle", timeout=8000)
+
+        self._upload_resume(page, job)
+        self._fill_common(page)
+        self._handle_essays(page, job)
+        self._handle_salary(page, job)
+        self._fill_demographics(page)
+
+        # SR multi-step: click Next / Continue until Submit
+        for _ in range(15):
+            page.wait_for_load_state("networkidle", timeout=6000)
+            if self._is_confirmation_page(page):
+                print("  ✅ SmartRecruiters submitted!")
+                return True
+            self._fill_common(page)
+            self._handle_essays(page, job)
+            advanced = False
+            for btn in ["Next", "Continue", "Save and continue"]:
+                if self._click(page, f"button:has-text('{btn}')", timeout=3000):
+                    print(f"  → {btn}")
+                    advanced = True
+                    break
+            if not advanced:
+                if self._click(page, "button:has-text('Submit')", timeout=4000):
+                    time.sleep(3)
+                    if self._is_confirmation_page(page):
+                        print("  ✅ SmartRecruiters submitted!")
+                        return True
+                break
+
+        if self._is_confirmation_page(page):
+            print("  ✅ SmartRecruiters submitted!")
+            return True
+
+        ans = self._ask(
+            "SmartRecruiters: form needs attention or already submitted?",
+            ["I submitted it — mark done", "Skip this job", "Stop session"],
+        )
+        if "stop" in ans.lower(): raise KeyboardInterrupt
+        return "skip" not in ans.lower()
+
     # ── Generic ───────────────────────────────────────────────────────────────
 
     def _apply_generic(self, page, job: dict):
@@ -780,13 +841,6 @@ class AutoApplyAgent:
         if any(k in content for k in ["create account", "sign up", "register"]):
             self._handle_account_creation(page)
             page.wait_for_load_state("networkidle", timeout=8000)
-
-        # Wait for Simplify to auto-fill — show live countdown
-        print(f"  ⏳ Simplify filling form", end="")
-        for i in range(SIMPLIFY_WAIT, 0, -1):
-            print(f"\r  ⏳ Simplify filling form — {i:2d}s remaining…  ", end="", flush=True)
-            time.sleep(1)
-        print(f"\r  ✅ Simplify done — checking fields…              ")
 
         self._upload_resume(page, job)
         self._fill_common(page)
@@ -922,6 +976,8 @@ class AutoApplyAgent:
                 success = self._apply_greenhouse(active, job)
             elif site == "lever":
                 success = self._apply_lever(active, job)
+            elif site == "smartrecruiters":
+                success = self._apply_smartrecruiters(active, job)
             else:
                 success = self._apply_generic(active, job)
         except KeyboardInterrupt:
@@ -1030,16 +1086,7 @@ def run_auto_apply(status_filter: str = "saved", source_filter: str | None = Non
         if not browser:
             return
 
-        # ── Give user time to log into Simplify in the new window ────────────
-        print("\n" + "━"*60)
-        print("⏳ You have 15 seconds to log in / set up Simplify in the new Chrome window.")
-        print("   The agent will start applying after the countdown.\n")
-        for i in range(15, 0, -1):
-            print(f"\r   Starting in {i:2d}s…  ", end="", flush=True)
-            time.sleep(1)
-        print("\r   ✅ Starting now!          ")
-        print("━"*60 + "\n")
-        # ─────────────────────────────────────────────────────────────────────
+        print("\n✅ Chrome ready — starting auto-apply loop…\n")
 
         agent = AutoApplyAgent(browser, pw)
         try:
@@ -1048,5 +1095,68 @@ def run_auto_apply(status_filter: str = "saved", source_filter: str | None = Non
             print("\nBrowser left open so you can review. Close it manually when done.")
 
 
+def apply_one_by_id(job_id: str):
+    """Apply to a single job by its DB id. Called from the dashboard terminal launcher."""
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+    from tracker import get_all_jobs, init_db
+    from playwright.sync_api import sync_playwright
+
+    init_db()
+    jobs = get_all_jobs()
+    job = next((j for j in jobs if j.get("id") == job_id), None)
+    if not job:
+        print(f"❌ Job id {job_id!r} not found in DB.")
+        input("\nPress Enter to close…")
+        return
+
+    print(f"\n{'━'*60}")
+    print(f"🎯  {job['title']}  @  {job['company']}")
+    print(f"    {job.get('apply_url','')}")
+    print(f"{'━'*60}\n")
+
+    launch_chrome_with_debug()
+
+    with sync_playwright() as pw:
+        browser = None
+        for attempt in range(12):
+            try:
+                browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{DEBUG_PORT}")
+                print(f"✅ Connected to Chrome (attempt {attempt+1})")
+                break
+            except Exception as e:
+                if attempt < 11:
+                    print(f"  Waiting for Chrome… ({attempt+1}/12)")
+                    time.sleep(2)
+                else:
+                    print(f"❌ Could not connect to Chrome: {e}")
+                    input("\nPress Enter to close…")
+                    return
+
+        if not browser:
+            return
+
+        agent = AutoApplyAgent(browser, pw)
+        try:
+            ok = agent.apply_one(job)
+            print(f"\n{'✅ Done!' if ok else '⏭ Skipped.'}")
+        except KeyboardInterrupt:
+            print("\n⛔ Stopped by user.")
+        except Exception as e:
+            print(f"\n❌ Error: {e}")
+        finally:
+            print("\nBrowser left open — close it manually when done.")
+            input("Press Enter to close this window…")
+
+
 if __name__ == "__main__":
-    run_auto_apply()
+    import argparse
+    parser = argparse.ArgumentParser(description="Auto-apply agent")
+    parser.add_argument("--job-id", help="Apply to a single job by its DB id (launched from dashboard)")
+    args = parser.parse_args()
+
+    if args.job_id:
+        apply_one_by_id(args.job_id)
+    else:
+        run_auto_apply()

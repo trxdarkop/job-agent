@@ -173,3 +173,163 @@ ASHBY_COMPANIES = [
     "predibase", "run-ai-io", "lightning", "determined",
     "dstack", "beam-cloud", "salad-cloud", "vast-ai",
 ]
+
+
+# Broad public job-board coverage beyond direct ATS lists. These boards often
+# surface smaller and mid-market companies that do not show up in curated
+# Greenhouse/Lever/Ashby lists.
+WORKABLE_COMPANIES = [
+    # Tech/startups
+    "canonical", "truelogic", "crossover", "netguru", "bairesdev",
+    "ciandt", "dataart", "thoughtworks", "xteam", "toptal",
+    "komoot", "brave", "automattic", "hotjar", "toggl", "pleo",
+    "goodnotes", "usercentrics", "n8n", "prezi", "payhawk",
+    "scaleway", "octopusdeploy", "aircall", "contentsquare",
+    # Services/vendors frequently posting software roles
+    "collabera", "roberthalf", "vdart", "tanisha-systems", "teksystems",
+    "insightglobal", "randstad", "apex-systems", "kforce",
+    "motion-recruitment", "akkodis", "yoh", "brooksource", "bcforward",
+    "artech", "intelliswift", "compunnel", "mindlance",
+    "pyramid-consulting", "infovision", "experis", "judge-group",
+    "spectraforce", "innova-solutions", "eliassen-group",
+    "matlen-silver", "beacon-hill", "rose-international",
+]
+
+
+SMARTRECRUITERS_COMPANIES = [
+    {"name": "Collabera", "id": "Collabera"},
+    {"name": "KPMG", "id": "KPMG"},
+    {"name": "Robert Half", "id": "RobertHalf"},
+    {"name": "VDart", "id": "VDart"},
+    {"name": "Tanisha Systems", "id": "TanishaSystems"},
+    {"name": "TEKsystems", "id": "TEKsystems"},
+    {"name": "Insight Global", "id": "InsightGlobal"},
+    {"name": "Randstad", "id": "Randstad"},
+    {"name": "Apex Systems", "id": "ApexSystems"},
+    {"name": "Kforce", "id": "Kforce"},
+    {"name": "Motion Recruitment", "id": "MotionRecruitment"},
+    {"name": "Akkodis", "id": "Akkodis"},
+    {"name": "Yoh", "id": "Yoh"},
+    {"name": "Artech", "id": "Artech"},
+    {"name": "Mindlance", "id": "Mindlance"},
+    {"name": "Pyramid Consulting", "id": "PyramidConsulting"},
+    {"name": "InfoVision", "id": "InfoVision"},
+    {"name": "Experis", "id": "Experis"},
+    {"name": "The Judge Group", "id": "TheJudgeGroup"},
+    {"name": "SPECTRAFORCE", "id": "Spectraforce"},
+    {"name": "Innova Solutions", "id": "InnovaSolutions"},
+    {"name": "Eliassen Group", "id": "EliassenGroup"},
+    {"name": "Beacon Hill", "id": "BeaconHill"},
+    {"name": "Rose International", "id": "RoseInternational"},
+    # Direct employers on SmartRecruiters-style boards.
+    {"name": "ServiceNow", "id": "ServiceNow"},
+    {"name": "Visa", "id": "Visa"},
+    {"name": "Bosch", "id": "BoschGroup"},
+    {"name": "Western Digital", "id": "WesternDigital"},
+    {"name": "Avalara", "id": "Avalara"},
+]
+
+
+# Companies that often post roles on behalf of end clients. The values are
+# aliases used to tag incoming rows as vendor postings no matter which source
+# supplied the job.
+VENDOR_COMPANY_ALIASES = {
+    "Collabera": ["collabera"],
+    "KPMG": ["kpmg"],
+    "Robert Half": ["robert half", "roberthalf"],
+    "VDart": ["vdart", "v dart"],
+    "Tanisha Systems": ["tanisha systems", "tanishasystems"],
+    "TEKsystems": ["teksystems", "tek systems"],
+    "Insight Global": ["insight global"],
+    "Randstad": ["randstad"],
+    "Apex Systems": ["apex systems", "apexsystems"],
+    "Kforce": ["kforce"],
+    "Motion Recruitment": ["motion recruitment"],
+    "Mondo": ["mondo"],
+    "Akkodis": ["akkodis", "modis"],
+    "Yoh": ["yoh"],
+    "Brooksource": ["brooksource"],
+    "BCforward": ["bcforward", "bc forward"],
+    "Artech": ["artech"],
+    "Intelliswift": ["intelliswift"],
+    "Compunnel": ["compunnel"],
+    "Mindlance": ["mindlance"],
+    "Syntricate": ["syntricate"],
+    "Pyramid Consulting": ["pyramid consulting"],
+    "InfoVision": ["infovision", "info vision"],
+    "Experis": ["experis"],
+    "ManpowerGroup": ["manpowergroup", "manpower group"],
+    "The Judge Group": ["the judge group", "judge group"],
+    "Tech Mahindra": ["tech mahindra"],
+    "LTIMindtree": ["ltimindtree", "lti mindtree"],
+    "Infosys": ["infosys"],
+    "TCS": ["tata consultancy services", "tcs"],
+    "Wipro": ["wipro"],
+    "Cognizant": ["cognizant"],
+    "HCLTech": ["hcltech", "hcl technologies", "hcl"],
+    "Capgemini": ["capgemini"],
+    "NTT DATA": ["ntt data"],
+    "EPAM": ["epam"],
+    "Slalom": ["slalom"],
+    "Deloitte": ["deloitte"],
+    "PwC": ["pwc", "pricewaterhousecoopers"],
+    "EY": ["ernst & young", "ey"],
+    "Accenture": ["accenture"],
+    "CGI": ["cgi"],
+    "Perficient": ["perficient"],
+    "Globant": ["globant"],
+    "Persistent Systems": ["persistent systems"],
+    "UST": ["ust global", "ust"],
+    "Hexaware": ["hexaware"],
+    "Virtusa": ["virtusa"],
+    "Mphasis": ["mphasis"],
+    "Softpath": ["softpath"],
+    "SPECTRAFORCE": ["spectraforce"],
+    "Innova Solutions": ["innova solutions"],
+    "Actalent": ["actalent"],
+    "Eliassen Group": ["eliassen group"],
+    "Matlen Silver": ["matlen silver"],
+    "Mitchell Martin": ["mitchell martin"],
+    "Beacon Hill": ["beacon hill"],
+    "Rose International": ["rose international"],
+    "Strategic Staffing Solutions": [
+        "strategic staffing solutions",
+        "strategic staffing",
+        "s3",
+    ],
+    "Systel": ["systel"],
+    "Tekwissen": ["tekwissen"],
+    "Emonics": ["emonics"],
+    "Lorven Technologies": ["lorven technologies"],
+}
+
+
+def _dedupe(items, key=None):
+    seen = set()
+    out = []
+    for item in items:
+        marker = key(item) if key else item
+        if marker in seen:
+            continue
+        seen.add(marker)
+        out.append(item)
+    return out
+
+
+GREENHOUSE_COMPANIES = _dedupe(GREENHOUSE_COMPANIES)
+LEVER_COMPANIES = _dedupe(LEVER_COMPANIES)
+ASHBY_COMPANIES = _dedupe(ASHBY_COMPANIES)
+WORKABLE_COMPANIES = _dedupe(WORKABLE_COMPANIES)
+WORKDAY_COMPANIES = _dedupe(
+    WORKDAY_COMPANIES,
+    key=lambda item: (
+        item.get("name", ""),
+        item.get("tenant", ""),
+        item.get("host", ""),
+        item.get("site", ""),
+    ),
+)
+SMARTRECRUITERS_COMPANIES = _dedupe(
+    SMARTRECRUITERS_COMPANIES,
+    key=lambda item: (item.get("name", ""), item.get("id", "")),
+)

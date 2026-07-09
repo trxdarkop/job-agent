@@ -9,6 +9,17 @@ import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+# Load .env early so ADZUNA/USAJOBS keys and webhook URLs are visible to the
+# whole app (previously only fetcher/webhooks loaded it, so the sidebar's
+# "Add Adzuna source" hint showed even when credentials were configured).
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
+IS_WINDOWS = sys.platform == "win32"
+
 from tracker import (
     STATUSES,
     delete_job,
@@ -20,6 +31,7 @@ from tracker import (
     get_funnel_stats,
     get_jobs_by_status,
     get_location_breakdown,
+    get_salary_stats,
     get_source_breakdown,
     get_weekly_trend,
     init_db,
@@ -38,6 +50,7 @@ from resume_matcher import (
     match_resumes,
     save_resume,
 )
+from vendor_utils import annotate_job_vendor, is_vendor_posting
 
 st.set_page_config(
     page_title="Job Tracker",
@@ -94,6 +107,11 @@ def cached_experience_breakdown() -> dict[str, int]:
     return get_experience_breakdown()
 
 
+@st.cache_data(ttl=30, show_spinner=False)
+def cached_salary_stats() -> dict:
+    return get_salary_stats()
+
+
 @st.cache_data(ttl=60, show_spinner=False)
 def cached_search_jobs(query: str) -> list[dict]:
     return search_jobs(query)
@@ -110,6 +128,9 @@ def _invalidate_job_caches():
     cached_jobs_by_status.clear()
     cached_funnel_stats.clear()
     cached_search_jobs.clear()
+    cached_source_exists.clear()
+    cached_export_csv.clear()
+    cached_pdf_report.clear()
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -122,6 +143,41 @@ def cached_match_for_job(job_id: str, job_title: str, job_desc: str,
     job = {"id": job_id, "title": job_title, "description_snippet": job_desc, "company": job_company}
     matches = match_resumes(job, resumes)
     return matches[0] if matches else None
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def cached_scores_for_jobs(rows: tuple, resumes_key: str) -> dict:
+    """
+    Bulk score many jobs in ONE cached call. `rows` is a tuple of
+    (id, title, description_snippet, company) tuples. Replaces the per-row
+    cached_match_for_job loop for the eager path — one cache lookup per rerun
+    instead of one per job (which cost seconds at a few hundred jobs).
+    """
+    resumes = cached_load_resumes()
+    if not resumes:
+        return {}
+    out: dict[str, tuple] = {}
+    for jid, title, desc, company in rows:
+        job = {"id": jid, "title": title, "description_snippet": desc, "company": company}
+        matches = match_resumes(job, resumes)
+        if matches:
+            out[jid] = matches[0]
+    return out
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def cached_export_csv() -> str:
+    return export_csv()
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def cached_pdf_report(applied_only: bool) -> bytes:
+    from pdf_export import build_pdf
+    stats = get_funnel_stats()
+    jobs = get_all_jobs()
+    if applied_only:
+        jobs = [j for j in jobs if j.get("status") in ("applied", "interview", "offer", "rejected")]
+    return build_pdf(stats, jobs, applied_only=applied_only)
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -148,6 +204,12 @@ SOURCE_COLORS = {
     "weworkremotely": ("#ea580c", "#fff"),
     "themuse": ("#db2777", "#fff"),
     "usajobs": ("#1d4ed8", "#fff"),
+    "arbeitnow": ("#0f766e", "#fff"),
+    "jobicy": ("#9333ea", "#fff"),
+    "remotive": ("#ef4444", "#fff"),
+    "himalayas": ("#0ea5e9", "#fff"),
+    "workable": ("#22c55e", "#0f172a"),
+    "smartrecruiters": ("#f97316", "#fff"),
     "linkedin": ("#0a66c2", "#fff"),
     "indeed": ("#003a9b", "#fff"),
     "glassdoor": ("#0caa41", "#fff"),
@@ -833,6 +895,11 @@ def _exp_badge(exp: str) -> str:
     return _badge(exp, bg, fg)
 
 
+def _vendor_badge(vendor_name: str = "") -> str:
+    label = f"Vendor: {vendor_name}" if vendor_name else "Vendor"
+    return _badge(label, "#f59e0b", "#111827")
+
+
 def _stage_header(label: str, count: int, stage_key: str) -> None:
     color = STAGE_HEADER_COLORS.get(stage_key, "#334155")
     st.markdown(
@@ -851,6 +918,8 @@ def _rel_time(dt_str: str) -> str:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     delta = datetime.now(timezone.utc) - dt
+    if delta.total_seconds() < 0:
+        return "just now"  # clock skew / future-dated posting
     days = delta.days
     hours = delta.seconds // 3600
     if days == 0:
@@ -858,6 +927,45 @@ def _rel_time(dt_str: str) -> str:
     if days == 1:
         return "1 day ago"
     return f"{days}d ago"
+
+
+def _ensure_vendor_columns(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty:
+        return df
+
+    df = df.copy()
+
+    # Rows are annotated at fetch time, so is_vendor is 0/1 for everything the
+    # pipeline inserted. Only rows where the column is genuinely missing/NULL
+    # (pre-migration DBs) need re-detection — running annotate_job_vendor over
+    # every is_vendor==0 row (i.e. ALL normal jobs) on every render was a major
+    # slowdown: ~100 vendor-alias regexes × every row × every interaction.
+    if "is_vendor" in df.columns:
+        needs_detection = pd.to_numeric(df["is_vendor"], errors="coerce").isna()
+    else:
+        needs_detection = pd.Series(True, index=df.index)
+
+    defaults = {
+        "is_vendor": 0,
+        "vendor_name": "",
+        "client_hint": "",
+    }
+    for col, default in defaults.items():
+        if col not in df.columns:
+            df[col] = default
+        else:
+            df[col] = df[col].fillna(default)
+
+    df["is_vendor"] = pd.to_numeric(df["is_vendor"], errors="coerce").fillna(0).astype(int)
+    if needs_detection.any():
+        for idx in df[needs_detection].index:
+            info = annotate_job_vendor(df.loc[idx].to_dict())
+            if int(info.get("is_vendor") or 0) == 1:
+                df.at[idx, "is_vendor"] = 1
+                df.at[idx, "vendor_name"] = info.get("vendor_name", "")
+                df.at[idx, "client_hint"] = info.get("client_hint", "")
+
+    return df
 
 
 def sidebar_nav():
@@ -881,7 +989,7 @@ def sidebar_nav():
 
     page = st.sidebar.radio(
         "Navigate",
-        ["🔍 Browse Jobs", "📋 Tracker", "📊 Analytics", "⏰ Follow-Ups", "📄 Resumes"],
+        ["🔍 Browse Jobs", "Vendors", "📋 Tracker", "📊 Analytics", "⏰ Follow-Ups", "📄 Resumes"],
         label_visibility="collapsed",
     )
     # Adzuna setup hint
@@ -898,10 +1006,10 @@ def sidebar_nav():
 
     st.sidebar.divider()
     if st.sidebar.button("🔄 Fetch New Jobs", use_container_width=True, help="Pull latest postings from all sources"):
-        with st.spinner("Fetching jobs from 200+ sources — this takes 60-120 seconds…"):
+        with st.spinner("Fetching jobs from all sources — usually 30-60 seconds..."):
             try:
                 from aggregator import aggregate
-                jobs, meta = aggregate(max_results=500, days=14, per_company_cap=25)
+                jobs, meta = aggregate(max_results=1000, days=14, per_company_cap=40)
                 upsert_jobs(jobs)
                 _invalidate_job_caches()
                 cached_company_stats.clear()
@@ -926,6 +1034,15 @@ def sidebar_nav():
                 f"{s}: {c}" for s, c in sorted(last_counts.items()) if c > 0
             )
             st.sidebar.caption(breakdown)
+
+    # Webhook status — show configured targets so user knows alerts will fire
+    try:
+        from webhooks import configured_targets
+        targets = configured_targets()
+        if targets:
+            st.sidebar.caption(f"🔔 Alerts: {', '.join(targets)}")
+    except Exception:
+        pass
 
     return page
 
@@ -1141,6 +1258,9 @@ def _render_job_cards(
         work_type = job.get("work_type", "Onsite")
         exp = job.get("experience_level", "Mid")
         age = _rel_time(job["posted_at"])
+        is_vendor = int(job.get("is_vendor") or 0) == 1
+        vendor_name = str(job.get("vendor_name") or "")
+        client_hint = str(job.get("client_hint") or "")
 
         posted_dt = None
         try:
@@ -1154,6 +1274,8 @@ def _render_job_cards(
             + _work_badge(work_type)
             + _exp_badge(exp)
         )
+        if is_vendor:
+            badges_html += _vendor_badge(vendor_name)
 
         match_info = job_scores.get(job["id"])
         match_chip_html = _score_chip(match_info[1]) if match_info else ""
@@ -1169,6 +1291,8 @@ def _render_job_cards(
                     f'<div class="job-company">at {job["company"]} {company_chip_html}</div>',
                     unsafe_allow_html=True,
                 )
+                if is_vendor and client_hint:
+                    st.caption(f"Client hint: {client_hint}")
             with col_chip:
                 if match_chip_html:
                     st.markdown(
@@ -1176,7 +1300,7 @@ def _render_job_cards(
                         unsafe_allow_html=True,
                     )
             with col_actions:
-                c1, c2, c3 = st.columns(3)
+                c1, c2, c3, c4 = st.columns(4)
                 with c1:
                     if is_applied:
                         st.link_button("Apply ↗", job["apply_url"],
@@ -1193,6 +1317,24 @@ def _render_job_cards(
                             st.session_state["_apply_open_url"] = job["apply_url"] or ""
                             st.toast(f"✓ Applied: {job['title']} — {job['company']}")
                             st.rerun()
+                with c4:
+                    # Auto-apply drives local Chrome via CDP — Windows-only.
+                    # CREATE_NEW_CONSOLE doesn't exist on Linux/macOS, so hide
+                    # the button entirely there (e.g. when hosted in the cloud).
+                    if not is_applied and IS_WINDOWS:
+                        if st.button("🤖", key=f"{key_prefix}auto_{job['id']}",
+                                     use_container_width=True,
+                                     help="Auto-Apply: launches Playwright agent in a new terminal to fill & submit this application"):
+                            import subprocess
+                            from pathlib import Path as _Path
+                            _script = str(_Path(__file__).parent / "auto_apply.py")
+                            _jid    = job["id"]
+                            subprocess.Popen(
+                                [sys.executable, _script, "--job-id", _jid],
+                                creationflags=subprocess.CREATE_NEW_CONSOLE,
+                                cwd=str(_Path(__file__).parent),
+                            )
+                            st.toast(f"🤖 Auto-apply launched for {job['company']} — check the new terminal window.")
                 with c2:
                     if is_applied:
                         if st.button("Undo", key=f"{key_prefix}undo_{job['id']}",
@@ -1293,7 +1435,7 @@ def page_browse():
         """, unsafe_allow_html=True)
         return
 
-    df = pd.DataFrame(all_jobs)
+    df = _ensure_vendor_columns(pd.DataFrame(all_jobs))
 
     # Sidebar filters
     with st.sidebar:
@@ -1312,6 +1454,8 @@ def page_browse():
                                   help="Hide companies with only 1 role and no recent activity")
         only_h1b_sponsors = st.checkbox("Only H1B sponsors", value=False,
                                           help="Only show companies with at least 1 H1B filing on record")
+        include_vendors = st.checkbox("Include vendor postings", value=False,
+                                      help="Vendor and staffing-company roles also appear on the Vendors page")
 
     now = datetime.now(timezone.utc)
 
@@ -1338,6 +1482,8 @@ def page_browse():
         mask &= df["work_type"].isin(sel_work)
     if show_saved_only:
         mask &= df["status"] == "saved"
+    if not include_vendors:
+        mask &= df["is_vendor"] != 1
     mask &= df["status"] != "applied"
     filtered = df[mask].reset_index(drop=True)
 
@@ -1346,13 +1492,9 @@ def page_browse():
     need_all_scores = bool(resumes) and (sort_by == "✨ Best match" or min_match > 0)
     job_scores: dict[str, tuple[str, float, dict]] = {}
     if need_all_scores and not filtered.empty:
-        for _, j in filtered.iterrows():
-            ms = cached_match_for_job(
-                j["id"], j["title"], j.get("description_snippet") or "",
-                j["company"], resumes_key,
-            )
-            if ms:
-                job_scores[j["id"]] = ms
+        sub = filtered[["id", "title", "description_snippet", "company"]].fillna("")
+        rows = tuple(sub.itertuples(index=False, name=None))
+        job_scores = cached_scores_for_jobs(rows, resumes_key)
 
     if min_match > 0 and job_scores:
         kept_ids = [jid for jid, (_n, score, _d) in job_scores.items()
@@ -1511,7 +1653,7 @@ def page_browse():
     with tab_browse:
         # Pagination — reset when filters change
         PAGE_SIZE = 12
-        filter_sig = f"{search_query}|{days_filter}|{sel_sources}|{sel_exp}|{sel_work}|{show_saved_only}|{min_match}|{hide_ghost}|{only_h1b_sponsors}|{sort_by}"
+        filter_sig = f"{search_query}|{days_filter}|{sel_sources}|{sel_exp}|{sel_work}|{show_saved_only}|{include_vendors}|{min_match}|{hide_ghost}|{only_h1b_sponsors}|{sort_by}"
         if st.session_state.get("_browse_sig") != filter_sig:
             st.session_state["_browse_sig"] = filter_sig
             st.session_state["_browse_page"] = 0
@@ -1577,6 +1719,189 @@ def page_browse():
                     applied_h1b[c] = s
         _render_job_cards(df_applied, applied_scores, company_stats, applied_h1b,
                           key_prefix="a_", is_applied=True, highlight_id="")
+
+
+def page_vendors():
+    st.markdown('<p class="gradient-header">Vendors</p>', unsafe_allow_html=True)
+    st.markdown(
+        '<p class="page-subtitle">Staffing, consulting, and implementation partners posting roles for end clients.</p>',
+        unsafe_allow_html=True,
+    )
+
+    all_jobs = cached_all_jobs()
+    if not all_jobs:
+        st.markdown("""
+        <div style="text-align:center;padding:60px 20px;opacity:0.7;">
+          <h3 style="margin:8px 0;">No vendor jobs yet</h3>
+          <p>Click <b>Fetch New Jobs</b> in the sidebar to pull direct and vendor postings.</p>
+        </div>
+        """, unsafe_allow_html=True)
+        return
+
+    df = _ensure_vendor_columns(pd.DataFrame(all_jobs))
+    vendor_mask = df["is_vendor"] == 1
+    if not vendor_mask.any():
+        vendor_mask = df.apply(lambda row: is_vendor_posting(row.to_dict()), axis=1)
+    vendor_df = df[vendor_mask].copy()
+
+    if vendor_df.empty:
+        st.info("No vendor-tagged postings yet. Fetch new jobs to populate this page.")
+        return
+
+    vendor_df["vendor_display"] = vendor_df["vendor_name"].astype(str).str.strip()
+    vendor_df.loc[vendor_df["vendor_display"] == "", "vendor_display"] = vendor_df["company"]
+
+    posted_dt = pd.to_datetime(vendor_df["posted_at"], errors="coerce", utc=True)
+    vendor_df["days_old"] = (
+        datetime.now(timezone.utc) - posted_dt
+    ).dt.days.fillna(999).astype(int)
+
+    col_search, col_sort, col_days = st.columns([2.2, 1, 1])
+    with col_search:
+        search_query = st.text_input(
+            "Search vendors",
+            placeholder="Java, React, KPMG, Robert Half, Dallas...",
+            key="vendor_search",
+            label_visibility="collapsed",
+        )
+    with col_sort:
+        sort_by = st.selectbox(
+            "Sort vendors",
+            ["Newest", "Vendor", "Company", "Client hint"],
+            key="vendor_sort",
+            label_visibility="collapsed",
+        )
+    with col_days:
+        days_filter = st.slider("Days", 1, 30, 14, key="vendor_days")
+
+    vendors = sorted(vendor_df["vendor_display"].dropna().unique().tolist())
+    sources = sorted(vendor_df["source"].dropna().unique().tolist())
+    work_types = sorted(vendor_df["work_type"].dropna().unique().tolist())
+
+    f1, f2, f3, f4 = st.columns(4)
+    with f1:
+        sel_vendors = st.multiselect("Vendor", vendors, default=vendors, key="vendor_filter")
+    with f2:
+        sel_sources = st.multiselect("Source", sources, default=sources, key="vendor_source_filter")
+    with f3:
+        sel_work = st.multiselect("Work Type", work_types, default=work_types, key="vendor_work_filter")
+    with f4:
+        hide_applied = st.checkbox("Hide applied", value=True, key="vendor_hide_applied")
+
+    mask = vendor_df["days_old"] <= days_filter
+    if sel_vendors:
+        mask &= vendor_df["vendor_display"].isin(sel_vendors)
+    if sel_sources:
+        mask &= vendor_df["source"].isin(sel_sources)
+    if sel_work:
+        mask &= vendor_df["work_type"].isin(sel_work)
+    if hide_applied:
+        mask &= vendor_df["status"] != "applied"
+    if search_query:
+        q = search_query.lower()
+        search_cols = ["vendor_display", "company", "title", "location", "client_hint", "description_snippet"]
+        search_mask = pd.Series([False] * len(vendor_df), index=vendor_df.index)
+        for col in search_cols:
+            if col in vendor_df.columns:
+                search_mask |= vendor_df[col].astype(str).str.lower().str.contains(q, regex=False, na=False)
+        mask &= search_mask
+
+    filtered = vendor_df[mask].copy()
+
+    if sort_by == "Newest":
+        filtered = filtered.sort_values("days_old", ascending=True)
+    elif sort_by == "Vendor":
+        filtered = filtered.sort_values(["vendor_display", "days_old"], ascending=[True, True])
+    elif sort_by == "Company":
+        filtered = filtered.sort_values(["company", "days_old"], ascending=[True, True])
+    elif sort_by == "Client hint":
+        filtered = filtered.sort_values(["client_hint", "days_old"], ascending=[True, True])
+    filtered = filtered.reset_index(drop=True)
+
+    total_vendor = len(vendor_df)
+    visible = len(filtered)
+    vendor_count = vendor_df["vendor_display"].nunique()
+    client_hint_count = vendor_df["client_hint"].astype(str).str.strip().replace("", pd.NA).nunique()
+    remote_pct = int((vendor_df["work_type"] == "Remote").sum() / total_vendor * 100) if total_vendor else 0
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Visible", f"{visible}", delta=f"of {total_vendor} vendor jobs")
+    m2.metric("Vendors", f"{vendor_count}")
+    m3.metric("Client hints", f"{client_hint_count}")
+    m4.metric("Remote %", f"{remote_pct}%")
+
+    tab_jobs, tab_summary = st.tabs(["Vendor jobs", "Vendor summary"])
+
+    with tab_summary:
+        summary = (
+            vendor_df.groupby("vendor_display")
+            .agg(
+                Roles=("id", "count"),
+                New_7d=("days_old", lambda s: int((s <= 7).sum())),
+                Sources=("source", "nunique"),
+                Client_Hints=("client_hint", lambda s: len({x for x in s.astype(str).str.strip() if x})),
+            )
+            .sort_values(["Roles", "New_7d"], ascending=[False, False])
+        )
+        st.dataframe(summary, use_container_width=True, height=360)
+
+        source_counts = vendor_df["source"].value_counts()
+        pills_html = " ".join(
+            f'<span class="stat-pill">{_source_badge(src)} {cnt}</span>'
+            for src, cnt in source_counts.items()
+        )
+        st.markdown(f'<div style="margin:14px 0 6px 0;">{pills_html}</div>', unsafe_allow_html=True)
+
+    with tab_jobs:
+        company_stats = cached_company_stats()
+        resumes = cached_load_resumes()
+        resumes_key = "|".join(sorted(resumes.keys())) if resumes else ""
+
+        PAGE_SIZE = 12
+        filter_sig = f"{search_query}|{sort_by}|{days_filter}|{sel_vendors}|{sel_sources}|{sel_work}|{hide_applied}"
+        if st.session_state.get("_vendor_sig") != filter_sig:
+            st.session_state["_vendor_sig"] = filter_sig
+            st.session_state["_vendor_page"] = 0
+
+        page = st.session_state.get("_vendor_page", 0)
+        total_pages = max(1, (len(filtered) + PAGE_SIZE - 1) // PAGE_SIZE)
+        page = min(page, total_pages - 1)
+        page_df = filtered.iloc[page * PAGE_SIZE: (page + 1) * PAGE_SIZE]
+
+        page_scores: dict[str, tuple[str, float, dict]] = {}
+        page_h1b: dict[str, dict] = {}
+        if resumes and not page_df.empty:
+            for _, j in page_df.iterrows():
+                ms = cached_match_for_job(
+                    j["id"], j["title"], j.get("description_snippet") or "",
+                    j["company"], resumes_key,
+                )
+                if ms:
+                    page_scores[j["id"]] = ms
+        for c in page_df["company"].dropna().unique():
+            s = cached_h1b_for_company(c)
+            if s:
+                page_h1b[c] = s
+
+        _render_job_cards(page_df, page_scores, company_stats, page_h1b, key_prefix="v_")
+
+        if total_pages > 1:
+            st.markdown("---")
+            cp, ci, cn = st.columns([1, 3, 1])
+            with cp:
+                if page > 0 and st.button("Prev", key="vendor_pg_prev", use_container_width=True):
+                    st.session_state["_vendor_page"] = page - 1
+                    st.rerun()
+            with ci:
+                st.markdown(
+                    f'<div class="page-info">Page {page + 1} of {total_pages} '
+                    f'- {page * PAGE_SIZE + 1}-{min((page + 1) * PAGE_SIZE, len(filtered))} of {len(filtered)} jobs</div>',
+                    unsafe_allow_html=True,
+                )
+            with cn:
+                if page < total_pages - 1 and st.button("Next", key="vendor_pg_next", use_container_width=True):
+                    st.session_state["_vendor_page"] = page + 1
+                    st.rerun()
 
 
 def _job_card_expander(job: dict, key_prefix: str):
@@ -1833,17 +2158,89 @@ def page_analytics():
 
     st.divider()
 
-    # ── CSV Export ──
+    # ── Applications per week ──
+    trend = get_weekly_trend(weeks=8)
+    if trend:
+        st.markdown("##### 📅 Applications per Week")
+        df_trend = pd.DataFrame(trend)
+        df_trend = df_trend.rename(columns={"week_start": "Week", "cnt": "Applications"}).set_index("Week")
+        st.bar_chart(df_trend, height=220)
+        st.caption("Jobs moved to applied/interview/offer, grouped by week")
+        st.divider()
+
+    # ── Salary insights ──
+    salary = cached_salary_stats()
+    if salary["total_with_salary"] > 0:
+        st.markdown(f"##### 💰 Salary Insights  "
+                    f"<span style='font-weight:400;color:#94a3b8;font-size:0.85rem;'>"
+                    f"{salary['total_with_salary']} jobs with salary data · "
+                    f"median ${salary['median']:,}</span>", unsafe_allow_html=True)
+        col_hist, col_src = st.columns(2)
+        with col_hist:
+            mids = salary["midpoints"]
+            # Bucket into $20k bins for the histogram
+            buckets: dict[str, int] = {}
+            for v in mids:
+                bucket_lo = (v // 20000) * 20000
+                key = f"${bucket_lo // 1000}–${(bucket_lo + 20000) // 1000}k"
+                buckets[key] = buckets.get(key, 0) + 1
+            df_hist = pd.DataFrame(
+                {"Range": list(buckets.keys()), "Jobs": list(buckets.values())}
+            ).set_index("Range")
+            st.bar_chart(df_hist, height=250)
+            st.caption("Distribution of salary midpoints across listed roles")
+        with col_src:
+            src_avg = salary["by_source_avg"]
+            if src_avg:
+                df_src_sal = pd.DataFrame(
+                    {"Source": [s.title() for s in src_avg.keys()],
+                     "Avg Salary ($)": list(src_avg.values())}
+                ).set_index("Source")
+                st.bar_chart(df_src_sal, height=250)
+                st.caption("Average salary midpoint by source")
+        st.divider()
+
+    # ── CSV / PDF Export — cached so reruns don't rebuild reports every time ──
     st.markdown("##### 📥 Export Data")
-    csv_data = export_csv()
+    csv_data = cached_export_csv()
+    all_jobs = cached_all_jobs()
+    applied_jobs = [j for j in all_jobs if j.get("status") in ("applied", "interview", "offer", "rejected")]
+
+    col_csv, col_pdf_all, col_pdf_applied = st.columns(3)
     if csv_data:
-        st.download_button(
-            label="Download all jobs as CSV",
-            data=csv_data,
-            file_name="job_applications.csv",
-            mime="text/csv",
-            use_container_width=False,
-        )
+        with col_csv:
+            st.download_button(
+                "📄 CSV (all jobs)",
+                data=csv_data,
+                file_name="job_applications.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
+        with col_pdf_all:
+            try:
+                pdf_bytes = cached_pdf_report(applied_only=False)
+                st.download_button(
+                    "📑 PDF (pipeline report)",
+                    data=pdf_bytes,
+                    file_name=f"pipeline_{date.today().isoformat()}.pdf",
+                    mime="application/pdf",
+                    use_container_width=True,
+                )
+            except ImportError:
+                st.caption("Install reportlab to enable PDF export")
+        with col_pdf_applied:
+            try:
+                pdf_bytes = cached_pdf_report(applied_only=True)
+                st.download_button(
+                    "📑 PDF (applied only)",
+                    data=pdf_bytes,
+                    file_name=f"applications_{date.today().isoformat()}.pdf",
+                    mime="application/pdf",
+                    use_container_width=True,
+                    disabled=not applied_jobs,
+                )
+            except ImportError:
+                pass
     else:
         st.caption("No data to export yet.")
 
@@ -1859,6 +2256,8 @@ def main():
 
     if page == "🔍 Browse Jobs":
         page_browse()
+    elif page == "Vendors":
+        page_vendors()
     elif page == "📋 Tracker":
         page_tracker()
     elif page == "📊 Analytics":
@@ -1877,6 +2276,10 @@ def main():
         attributions.append("[We Work Remotely](https://weworkremotely.com)")
     if cached_source_exists("themuse"):
         attributions.append("[The Muse](https://www.themuse.com)")
+    if cached_source_exists("remotive"):
+        attributions.append("[Remotive](https://remotive.com)")
+    if cached_source_exists("himalayas"):
+        attributions.append("[Himalayas](https://himalayas.app)")
     if attributions:
         st.sidebar.caption("Data from: " + ", ".join(attributions))
 

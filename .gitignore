@@ -4,4 +4,7 @@ __pycache__/
 *.db
 *.sqlite3
 *.docx
+*.log
 =0.30.0
+nul
+scratch/

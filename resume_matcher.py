@@ -1,3 +1,4 @@
+import hashlib
 import math
 import re
 from collections import Counter
@@ -12,6 +13,73 @@ try:
     from docx import Document
 except ImportError:
     Document = None
+
+# Optional semantic-matching path. Loaded lazily so the (~80MB) model + torch
+# import don't slow the cold start of every CLI command.
+_SEMANTIC_AVAILABLE: bool | None = None
+_SEMANTIC_MODEL = None
+_EMBEDDING_CACHE: dict[str, list[float]] = {}
+
+
+def _semantic_ready() -> bool:
+    global _SEMANTIC_AVAILABLE, _SEMANTIC_MODEL
+    if _SEMANTIC_AVAILABLE is not None:
+        return _SEMANTIC_AVAILABLE
+    try:
+        from sentence_transformers import SentenceTransformer  # noqa
+        _SEMANTIC_AVAILABLE = True
+    except Exception:
+        _SEMANTIC_AVAILABLE = False
+    return _SEMANTIC_AVAILABLE
+
+
+def _get_model():
+    """Lazy-load the sentence-transformer model. Cached after first call."""
+    global _SEMANTIC_MODEL
+    if _SEMANTIC_MODEL is None:
+        from sentence_transformers import SentenceTransformer
+        # all-MiniLM-L6-v2: ~80MB, 384-dim embeddings, CPU-friendly, accurate for short text.
+        _SEMANTIC_MODEL = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
+    return _SEMANTIC_MODEL
+
+
+def _embed(text: str) -> list[float] | None:
+    """Compute a unit-norm embedding for `text`. Cached by hash. Returns None on failure."""
+    if not text or not _semantic_ready():
+        return None
+    key = hashlib.sha1(text.encode("utf-8", errors="ignore")).hexdigest()
+    if key in _EMBEDDING_CACHE:
+        return _EMBEDDING_CACHE[key]
+    try:
+        vec = _get_model().encode([text], normalize_embeddings=True)[0].tolist()
+    except Exception:
+        return None
+    _EMBEDDING_CACHE[key] = vec
+    return vec
+
+
+def _cosine(a: list[float], b: list[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    # Vectors come pre-normalized → dot product equals cosine similarity.
+    return float(sum(x * y for x, y in zip(a, b)))
+
+
+def _semantic_score(job_text: str, resume_text: str) -> float:
+    """Semantic similarity in [0, 1]. Returns 0.0 if embedding unavailable."""
+    a = _embed(job_text)
+    if a is None:
+        return 0.0
+    # Resume can be long — clip so embeddings stay focused, but keep enough to
+    # cover the skills/experience sections (often past the 2000-char mark on a
+    # 2-page resume), which were getting truncated before.
+    b = _embed(resume_text[:4000])
+    if b is None:
+        return 0.0
+    # Cosine sim is in [-1, 1]; clamp + rescale to [0, 1].
+    sim = _cosine(a, b)
+    return max(0.0, min(1.0, (sim + 1.0) / 2.0))
+
 
 RESUME_DIR = Path(__file__).parent / "resumes"
 
@@ -55,6 +123,30 @@ SKILL_ALIASES = {
     "gcloud": "gcp", "google cloud": "gcp",
     "amazon web services": "aws", "microsoft azure": "azure",
 }
+
+
+# ─── Boundary-aware matching ───
+# Naive str.replace / `in` checks corrupt tokens (e.g. "go"→"golang" mangles
+# "google", "ml"→"machine learning" mangles "html") and create false-positive
+# skill hits ("java" inside "javascript", "rust" inside "trust"). We match each
+# term only when it isn't flanked by another alphanumeric char. Special chars in
+# terms (c++, c#, node.js, ci/cd) are escaped, so the boundaries still hold.
+
+def _boundary_re(term: str) -> re.Pattern:
+    return re.compile(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])")
+
+# Longest-first so multi-word aliases ("google cloud") win over their prefixes ("go").
+_ALIAS_PATTERNS = [
+    (_boundary_re(alias), canonical)
+    for alias, canonical in sorted(SKILL_ALIASES.items(), key=lambda kv: -len(kv[0]))
+]
+_SKILL_PATTERNS = [(skill, _boundary_re(skill)) for skill in TECH_SKILLS]
+
+
+def _normalize_aliases(text: str) -> str:
+    for pat, canonical in _ALIAS_PATTERNS:
+        text = pat.sub(canonical, text)
+    return text
 
 
 def _ensure_dir():
@@ -111,23 +203,17 @@ def load_resumes() -> dict[str, str]:
 
 def _tokenize(text: str) -> list[str]:
     """Extract meaningful tokens from text."""
-    text = text.lower()
-    # Normalize aliases first
-    for alias, canonical in SKILL_ALIASES.items():
-        text = text.replace(alias, canonical)
+    text = _normalize_aliases(text.lower())
     tokens = re.findall(r"\b[\w.+#/-]+\b", text)
     return [t for t in tokens if len(t) >= 2]
 
 
 def _extract_skills(text: str) -> set[str]:
     """Extract recognized tech skills from text."""
-    text_lower = text.lower()
-    # Normalize aliases
-    for alias, canonical in SKILL_ALIASES.items():
-        text_lower = text_lower.replace(alias, canonical)
+    text_lower = _normalize_aliases(text.lower())
     found = set()
-    for skill in TECH_SKILLS:
-        if skill in text_lower:
+    for skill, pat in _SKILL_PATTERNS:
+        if pat.search(text_lower):
             found.add(skill)
     return found
 
@@ -287,13 +373,33 @@ def match_resumes(job: dict, resumes: dict[str, str]) -> list[tuple[str, float, 
         # have nearly-identical skills sections, like backend vs frontend variants)
         intent = _intent_score(job_intents, resume_intents)
 
-        composite = (tfidf * 0.25) + (bigram_score * 0.10) + (skill_score * 0.25) + (intent * 0.40)
+        # Signal 5 (optional): Semantic similarity via embeddings. When the
+        # sentence-transformers model is available, it replaces the bigram
+        # signal and absorbs part of the TF-IDF weight — embeddings capture
+        # paraphrases and concept overlap that token matching misses.
+        semantic = _semantic_score(job_text, resume_text) if _semantic_ready() else 0.0
+
+        if semantic > 0:
+            composite = (
+                (tfidf    * 0.15) +
+                (semantic * 0.25) +
+                (skill_score * 0.25) +
+                (intent   * 0.35)
+            )
+        else:
+            composite = (
+                (tfidf       * 0.25) +
+                (bigram_score* 0.10) +
+                (skill_score * 0.25) +
+                (intent      * 0.40)
+            )
 
         details = {
             "tfidf": round(tfidf, 3),
             "bigram": round(bigram_score, 3),
             "skill_match": round(skill_score, 3),
             "intent": round(intent, 3),
+            "semantic": round(semantic, 3) if semantic else None,
             "matched_intents": sorted(job_intents & resume_intents),
             "job_intents": sorted(job_intents),
             "resume_intents": sorted(resume_intents),

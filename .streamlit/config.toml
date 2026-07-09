@@ -2,9 +2,11 @@
 showErrorDetails = true
 
 [server]
-port = 8502
-address = "localhost"
 headless = true
 
 [logger]
 level = "info"
+
+# NOTE: port/address are intentionally NOT pinned here — cloud hosts
+# (Streamlit Community Cloud) need to bind their own address/port.
+# Locally, `python main.py dashboard` passes --server.port 8502 explicitly.
