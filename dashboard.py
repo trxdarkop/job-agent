@@ -134,35 +134,77 @@ def _invalidate_job_caches():
     cached_pdf_report.clear()
 
 
-@st.cache_data(ttl=60, show_spinner=False)
+# Score memo — one persistent dict via st.cache_resource, seeded from SQLite.
+# Match scores for a (job, resume-set) pair never change, so they must survive
+# DB mutations, reruns, AND restarts. IMPORTANT: a bare module-level dict does
+# NOT work here — the main script re-executes top-to-bottom on every
+# interaction, resetting any global. st.cache_resource returns the same object
+# across reruns/sessions, and the SQLite seed makes cold starts fast too.
+@st.cache_resource(show_spinner=False)
+def _score_memo() -> dict:
+    from tracker import load_score_cache
+    try:
+        return load_score_cache()
+    except Exception:
+        return {}
+
+
 def cached_match_for_job(job_id: str, job_title: str, job_desc: str,
                          job_company: str, resumes_key: str) -> tuple | None:
-    """Match a single job against current resumes. Cached by job_id+resumes_key."""
+    """Match a single job against current resumes. Memoized by job_id+resumes_key."""
+    memo = _score_memo()
+    key = (job_id, resumes_key)
+    hit = memo.get(key)
+    if hit is not None:
+        return hit
     resumes = cached_load_resumes()
     if not resumes:
         return None
     job = {"id": job_id, "title": job_title, "description_snippet": job_desc, "company": job_company}
     matches = match_resumes(job, resumes)
-    return matches[0] if matches else None
+    if matches:
+        memo[key] = matches[0]
+        try:
+            from tracker import save_scores
+            save_scores({key: matches[0]})
+        except Exception:
+            pass
+        return matches[0]
+    return None
 
 
-@st.cache_data(ttl=60, show_spinner=False)
 def cached_scores_for_jobs(rows: tuple, resumes_key: str) -> dict:
     """
-    Bulk score many jobs in ONE cached call. `rows` is a tuple of
-    (id, title, description_snippet, company) tuples. Replaces the per-row
-    cached_match_for_job loop for the eager path — one cache lookup per rerun
-    instead of one per job (which cost seconds at a few hundred jobs).
+    Bulk score jobs, memo-backed: only jobs not seen before are actually
+    scored (then persisted in one batch). First render after a fetch pays the
+    cost once; every interaction after that is dict lookups.
     """
-    resumes = cached_load_resumes()
-    if not resumes:
-        return {}
+    memo = _score_memo()
     out: dict[str, tuple] = {}
+    new: dict[tuple, tuple] = {}
+    resumes = None
     for jid, title, desc, company in rows:
-        job = {"id": jid, "title": title, "description_snippet": desc, "company": company}
-        matches = match_resumes(job, resumes)
-        if matches:
-            out[jid] = matches[0]
+        key = (jid, resumes_key)
+        hit = memo.get(key)
+        if hit is None:
+            if resumes is None:
+                resumes = cached_load_resumes()
+            if not resumes:
+                break
+            job = {"id": jid, "title": title, "description_snippet": desc, "company": company}
+            matches = match_resumes(job, resumes)
+            if matches:
+                hit = matches[0]
+                memo[key] = hit
+                new[key] = hit
+        if hit:
+            out[jid] = hit
+    if new:
+        try:
+            from tracker import save_scores
+            save_scores(new)
+        except Exception:
+            pass
     return out
 
 
@@ -186,6 +228,13 @@ def cached_h1b_for_company(company: str) -> dict | None:
     """Cache H1B lookup for a company (cached-only — no HTTP from this fn)."""
     from h1b_lookup import get_cached_only
     return get_cached_only(company)
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def cached_h1b_company_set() -> set:
+    """Set of companies with any H1B cache entry — one query instead of one per company."""
+    from h1b_lookup import cached_company_names
+    return cached_company_names()
 
 STATUS_EMOJI = {
     "saved": "🔖",
@@ -1556,9 +1605,10 @@ def page_browse():
     )
     st.markdown(f'<div style="margin:14px 0 6px 0;">{pills_html}</div>', unsafe_allow_html=True)
 
-    # Compute "uncached" using only currently-filtered companies (lightweight cache lookups).
+    # Compute "uncached" via one batched cache-set query (not one lookup per company).
     visible_companies = sorted(filtered["company"].dropna().unique().tolist())
-    uncached = [c for c in visible_companies if cached_h1b_for_company(c) is None]
+    h1b_known = cached_h1b_company_set()
+    uncached = [c for c in visible_companies if c not in h1b_known]
 
     # H1B prefetch banner — non-blocking, opt-in
     if uncached:
@@ -1577,6 +1627,7 @@ def page_browse():
                     fetched = prefetch_companies(uncached, max_workers=12)
                     h1b_stats.update(fetched)
                 cached_h1b_for_company.clear()
+                cached_h1b_company_set.clear()
                 st.rerun()
 
     # ── Tabs ──
