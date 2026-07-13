@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Python-based job search aggregator + tracker. Fetches US tech listings from ~13 ATS / job-board sources, filters by role + US location + recency, stores in SQLite, surfaces them through a Streamlit dashboard with resume matching, H1B sponsorship signals, AI resume tailoring, and a Playwright-based auto-apply agent.
+Python-based job search aggregator + tracker. Fetches US tech listings from ~16 ATS / job-board sources, filters by role + US location + recency, stores in SQLite, surfaces them through a Streamlit dashboard with resume matching, H1B sponsorship signals, and AI resume tailoring. (A Playwright auto-apply agent existed but was removed 2026-07 at the user's request — user applies manually.)
 
 ## Commands
 
@@ -20,9 +20,6 @@ python -m streamlit run tailor_app.py
 
 # Print follow-ups due today
 python main.py follow-ups
-
-# Playwright + Simplify auto-apply loop (Windows; uses real Chrome via CDP)
-python main.py auto-apply --status saved [--source greenhouse]
 
 # Install deps
 pip install -r requirements.txt
@@ -60,8 +57,6 @@ fetch_all_sources()      # parallel HTTP across ATS platforms (fetcher.py)
 - **`resume_matcher.py`** — PDF/DOCX text extraction. Multi-signal scoring: TF-IDF + bigrams + skill-glossary overlap + **role-intent match** (intents: `backend / frontend / fullstack / ai / data / devops / mobile / senior / junior`). If `sentence-transformers` is installed, a 5th **semantic-embedding signal** replaces bigrams and absorbs part of the TF-IDF weight — embeddings are lazy-loaded (model: `all-MiniLM-L6-v2`, ~80MB) and cached in-process by text hash. Has skill alias map (`js → javascript`, `k8s → kubernetes`, etc.).
 
 - **`resume_tailor.py`** — Anchor-based parser (slices on "Professional Summary:", "Technical Skills:", etc.) + DOCX builder. Generates a tailored resume per job. Lazy-imported in `dashboard.py` to keep cold start fast.
-
-- **`auto_apply.py`** — Playwright + Simplify auto-fill loop. **Windows-only path** (`C:\Program Files\Google\Chrome\...`). Closes Chrome, relaunches it with `--remote-debugging-port=9222` against a side profile (`%LOCALAPPDATA%\GoogleAutoApply`) so the user's main Chrome can stay open. Connects via CDP. Contains hardcoded `PROFILE` and `EDUCATION` dicts; the ATS account password comes from `AUTOAPPLY_PASSWORD` in `.env` (never hardcode it — this file is committed). The dashboard's 🤖 button is hidden when `sys.platform != "win32"` (cloud deployments).
 
 - **`webhooks.py`** — Fires non-blocking POSTs on newly-inserted jobs from `upsert_jobs`. Targets: `WEBHOOK_URL` (generic JSON), `SLACK_WEBHOOK_URL`, `DISCORD_WEBHOOK_URL`. Delivered on a daemon thread; failures are swallowed so ingestion never stalls.
 
@@ -147,12 +142,10 @@ There is intentionally **no auto-switch to the Applied tab** — the user stays 
 Hosted on Streamlit Community Cloud (share.streamlit.io) from the private GitHub repo `trxdarkop/job-agent`, main file `dashboard.py`. Key constraints:
 - Cloud storage is **ephemeral** — `jobs.db` resets on app reboot/redeploy. Fetch repopulates it; tracker statuses set in the cloud do not survive a reboot and do not sync with the local DB.
 - Resumes are committed to the (private) repo, so resume matching works in the cloud out of the box.
-- API keys go in Streamlit Cloud **App settings → Secrets** (exposed as env vars, same names as `.env`).
-- Auto-apply is local-Windows-only and hidden in the cloud.
+- API keys go in host env vars / secrets (same names as `.env`); `APP_PASSWORD` gates the public URL.
 
 ## Known Issues
 
 - JobSpy (LinkedIn / Indeed / Glassdoor / ZipRecruiter) is blocked by those sites; it's removed from the default fetch (see fetcher.py note).
 - Resume matcher uses keyword overlap unless sentence-transformers is installed — false negatives on acronyms.
-- `auto_apply.py` is Windows + Simplify-extension specific. Hardcoded user profile.
 - "Open in background tab" is browser-policy controlled. The synthetic Ctrl+Click trick works in Chrome / Edge / recent Firefox; older Firefox + Safari may still steal focus.

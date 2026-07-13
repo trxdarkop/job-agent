@@ -100,10 +100,6 @@ def main():
     sub.add_parser("dashboard", help="Launch Streamlit dashboard at http://localhost:8502")
     sub.add_parser("follow-ups", help="Print today's due follow-ups")
 
-    apply_p = sub.add_parser("auto-apply", help="Automatically apply to jobs using Playwright browser agent")
-    apply_p.add_argument("--status", default="saved", choices=["saved", "all"], help="Which jobs to apply to")
-    apply_p.add_argument("--source", default=None, help="Filter by source (e.g. greenhouse, workday, amazon)")
-
     args = parser.parse_args()
 
     if args.command == "fetch":
@@ -112,9 +108,6 @@ def main():
         cmd_dashboard(args)
     elif args.command == "follow-ups":
         cmd_follow_ups(args)
-    elif args.command == "auto-apply":
-        from auto_apply import run_auto_apply
-        run_auto_apply(status_filter=args.status, source_filter=args.source)
     else:
         parser.print_help()
 
