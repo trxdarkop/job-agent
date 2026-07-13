@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: job-agent
+    runtime: python
+    plan: free
+    branch: cloud-deploy
+    buildCommand: pip install -r requirements.txt
+    startCommand: streamlit run dashboard.py --server.port $PORT --server.address 0.0.0.0 --server.headless true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.4
+      # Access password for the public URL — set the value in the Render dashboard
+      - key: APP_PASSWORD
+        sync: false

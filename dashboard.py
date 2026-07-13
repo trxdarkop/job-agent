@@ -1,3 +1,4 @@
+import os
 import sys
 import time
 from datetime import date, datetime, timezone
@@ -2245,7 +2246,31 @@ def page_analytics():
         st.caption("No data to export yet.")
 
 
+def _require_password() -> bool:
+    """
+    Optional access gate for public hosting. Active only when APP_PASSWORD is
+    set in the environment (cloud deployments) — local runs skip it entirely.
+    """
+    pw = os.environ.get("APP_PASSWORD", "")
+    if not pw or st.session_state.get("_authed"):
+        return True
+
+    st.markdown("## 🔒 Job Tracker")
+    st.caption("This dashboard is private. Enter the access password.")
+    entered = st.text_input("Password", type="password", key="_gate_pw")
+    if entered:
+        if entered == pw:
+            st.session_state["_authed"] = True
+            st.rerun()
+        else:
+            st.error("Wrong password.")
+    return False
+
+
 def main():
+    if not _require_password():
+        return
+
     # Initialize theme preference
     if "dark_mode" not in st.session_state:
         st.session_state.dark_mode = True
