@@ -241,6 +241,15 @@ def _row_to_stats(row, fresh: bool) -> dict:
     }
 
 
+def cached_company_names() -> set[str]:
+    """All company names present in the cache (any TTL). One query — used by
+    the dashboard to compute the 'not yet loaded' banner without per-company lookups."""
+    _init()
+    with _conn() as con:
+        rows = con.execute("SELECT company FROM h1b_cache").fetchall()
+    return {r["company"] for r in rows}
+
+
 def get_cached_only(company: str) -> dict | None:
     """Return cached stats if present (regardless of TTL), else None. No HTTP."""
     if not company or not company.strip():

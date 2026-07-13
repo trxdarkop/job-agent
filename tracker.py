@@ -1,5 +1,6 @@
 import csv
 import io
+import json
 import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
@@ -21,7 +22,16 @@ def _conn():
         con.close()
 
 
+_DB_INITIALIZED = False
+
+
 def init_db():
+    """Idempotent schema setup. Runs the real work once per process — every
+    tracker call invokes this, and paying CREATE TABLE + 10 ALTER attempts +
+    backfill UPDATE on each button click added visible latency."""
+    global _DB_INITIALIZED
+    if _DB_INITIALIZED:
+        return
     with _conn() as con:
         con.execute("""
             CREATE TABLE IF NOT EXISTS applications (
@@ -69,6 +79,44 @@ def init_db():
         )
         con.execute(
             "CREATE INDEX IF NOT EXISTS idx_applications_vendor ON applications(is_vendor, vendor_name)"
+        )
+        # Resume-match score cache — scores are deterministic per (job, resume set),
+        # so persisting them makes dashboard cold starts fast (no 20s re-score).
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS match_scores (
+                job_id      TEXT,
+                resumes_key TEXT,
+                payload     TEXT,
+                PRIMARY KEY (job_id, resumes_key)
+            )
+        """)
+    _DB_INITIALIZED = True
+
+
+def load_score_cache() -> dict:
+    """{(job_id, resumes_key): (resume_name, score, details)} from disk."""
+    init_db()
+    with _conn() as con:
+        rows = con.execute("SELECT job_id, resumes_key, payload FROM match_scores").fetchall()
+    out = {}
+    for r in rows:
+        try:
+            name, score, details = json.loads(r["payload"])
+            out[(r["job_id"], r["resumes_key"])] = (name, score, details)
+        except Exception:
+            pass
+    return out
+
+
+def save_scores(entries: dict) -> None:
+    """Write-through for newly computed match scores. entries keyed like load_score_cache."""
+    if not entries:
+        return
+    init_db()
+    with _conn() as con:
+        con.executemany(
+            "INSERT OR REPLACE INTO match_scores (job_id, resumes_key, payload) VALUES (?, ?, ?)",
+            [(jid, rk, json.dumps(list(val))) for (jid, rk), val in entries.items()],
         )
 
 
