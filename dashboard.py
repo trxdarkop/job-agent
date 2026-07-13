@@ -19,8 +19,6 @@ try:
 except ImportError:
     pass
 
-IS_WINDOWS = sys.platform == "win32"
-
 from tracker import (
     STATUSES,
     delete_job,
@@ -1350,7 +1348,7 @@ def _render_job_cards(
                         unsafe_allow_html=True,
                     )
             with col_actions:
-                c1, c2, c3, c4 = st.columns(4)
+                c1, c2, c3 = st.columns(3)
                 with c1:
                     if is_applied:
                         st.link_button("Apply ↗", job["apply_url"],
@@ -1367,24 +1365,6 @@ def _render_job_cards(
                             st.session_state["_apply_open_url"] = job["apply_url"] or ""
                             st.toast(f"✓ Applied: {job['title']} — {job['company']}")
                             st.rerun()
-                with c4:
-                    # Auto-apply drives local Chrome via CDP — Windows-only.
-                    # CREATE_NEW_CONSOLE doesn't exist on Linux/macOS, so hide
-                    # the button entirely there (e.g. when hosted in the cloud).
-                    if not is_applied and IS_WINDOWS:
-                        if st.button("🤖", key=f"{key_prefix}auto_{job['id']}",
-                                     use_container_width=True,
-                                     help="Auto-Apply: launches Playwright agent in a new terminal to fill & submit this application"):
-                            import subprocess
-                            from pathlib import Path as _Path
-                            _script = str(_Path(__file__).parent / "auto_apply.py")
-                            _jid    = job["id"]
-                            subprocess.Popen(
-                                [sys.executable, _script, "--job-id", _jid],
-                                creationflags=subprocess.CREATE_NEW_CONSOLE,
-                                cwd=str(_Path(__file__).parent),
-                            )
-                            st.toast(f"🤖 Auto-apply launched for {job['company']} — check the new terminal window.")
                 with c2:
                     if is_applied:
                         if st.button("Undo", key=f"{key_prefix}undo_{job['id']}",

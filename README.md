@@ -13,7 +13,6 @@ and serves a Streamlit dashboard with:
 - **Analytics** — funnel, weekly application trend, salary insights, CSV/PDF export
 - **Follow-Ups** — due-date reminders
 - **Resumes** — upload up to 4 resumes; best match auto-selected per job
-- **Auto-apply** (local Windows only) — Playwright agent that drives Chrome
 
 ## Run locally
 
@@ -39,4 +38,3 @@ Also works on Streamlit Community Cloud (main file `dashboard.py`, secrets in
 App settings). Notes for any free host:
 - Storage is ephemeral — click **Fetch New Jobs** after a restart/redeploy.
 - Free instances sleep when idle; first load after a while takes ~30-60s.
-- The auto-apply agent is hidden in the cloud (needs local Chrome on Windows).
