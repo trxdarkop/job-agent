@@ -199,6 +199,26 @@ def cached_scores_for_jobs(rows: tuple, resumes_key: str, compute: bool = True) 
     out: dict[str, tuple] = {}
     new: dict[tuple, tuple] = {}
     resumes = None
+    # Flush to SQLite every FLUSH_EVERY jobs instead of once at the very end.
+    # On a slow host this loop can run for minutes; saving only at the end
+    # means a crash/restart partway through (OOM, idle-sleep respawn) throws
+    # away all of that CPU time with nothing persisted to show for it — the
+    # in-process `memo` survives a same-process rerun, but not an actual
+    # process restart. Flushing periodically bounds how much work a restart
+    # can lose, and each retry after one converges instead of restarting from
+    # zero forever.
+    FLUSH_EVERY = 50
+
+    def _flush():
+        if not new:
+            return
+        try:
+            from tracker import save_scores
+            save_scores(new)
+            new.clear()
+        except Exception:
+            pass
+
     for jid, title, desc, company in rows:
         key = (jid, resumes_key)
         hit = memo.get(key)
@@ -215,14 +235,11 @@ def cached_scores_for_jobs(rows: tuple, resumes_key: str, compute: bool = True) 
                 hit = matches[0]
                 memo[key] = hit
                 new[key] = hit
+                if len(new) >= FLUSH_EVERY:
+                    _flush()
         if hit:
             out[jid] = hit
-    if new:
-        try:
-            from tracker import save_scores
-            save_scores(new)
-        except Exception:
-            pass
+    _flush()
     return out
 
 
@@ -1091,6 +1108,17 @@ def sidebar_nav():
     # either — see aggregate()'s docstring), so this fetch just takes longer.
     _on_render = bool(os.environ.get("RENDER"))
     _fetch_workers = 4 if _on_render else None
+    # Scoring is a SEPARATE cost from fetching — it's a plain CPU-bound loop
+    # (match_resumes × every resume) over every row the fetch keeps, and it
+    # ALSO runs on this box's single throttled vCPU. Measured 51s locally,
+    # single-threaded, for 719 jobs × 5 resumes — Render stretched that past 5
+    # minutes on top of the fetch itself. max_results/per_company_cap don't
+    # affect fetch time (see aggregate()'s docstring) but DO cap how many rows
+    # end up in the DB, which is what scoring, H1B lookups, and rendering all
+    # iterate over afterward — so shrinking them here is what actually buys
+    # back time on every render after the fetch, not just this one.
+    _fetch_max_results = 250 if _on_render else 1000
+    _fetch_company_cap = 15 if _on_render else 40
     _fetch_spinner_msg = (
         "Fetching jobs — this host has limited CPU/memory, can take 5-10 minutes. "
         "Don't close this tab or click again."
@@ -1101,7 +1129,8 @@ def sidebar_nav():
         with st.spinner(_fetch_spinner_msg):
             try:
                 from aggregator import aggregate
-                jobs, meta = aggregate(max_results=1000, days=14, per_company_cap=40,
+                jobs, meta = aggregate(max_results=_fetch_max_results, days=14,
+                                       per_company_cap=_fetch_company_cap,
                                        max_workers=_fetch_workers)
                 upsert_jobs(jobs)
                 _invalidate_job_caches()
