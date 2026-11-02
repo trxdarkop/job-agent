@@ -139,10 +139,12 @@ There is intentionally **no auto-switch to the Applied tab** — the user stays 
 
 ## Deployment
 
-Hosted on Streamlit Community Cloud (share.streamlit.io) from the private GitHub repo `trxdarkop/job-agent`, main file `dashboard.py`. Key constraints:
+Hosted on Render (free tier) from `render.yaml`, deploying from the `main` branch of `trxdarkop/job-agent`. Key constraints:
+- Render's free tier is **one shared vCPU, 512MB RAM** (confirmed via its own boot log: "Setting WEB_CONCURRENCY=1 based on available CPUs"). The default fetch concurrency (16 workers) OOM-crashed it mid-fetch — dashboard.py detects `os.environ["RENDER"]` and drops to `max_workers=4` there, which takes ~5-10 minutes for a full fetch instead of ~1-2. See `aggregate()`'s docstring in `aggregator.py` before changing fetch concurrency again.
 - Cloud storage is **ephemeral** — `jobs.db` resets on app reboot/redeploy. Fetch repopulates it; tracker statuses set in the cloud do not survive a reboot and do not sync with the local DB.
 - Resumes are committed to the (private) repo, so resume matching works in the cloud out of the box.
-- API keys go in host env vars / secrets (same names as `.env`); `APP_PASSWORD` gates the public URL.
+- API keys go in host env vars / secrets (same names as `.env`); `APP_PASSWORD` gates the public URL — unset it entirely to disable the gate rather than leaving a blank/forgotten value.
+- Render only auto-redeploys on push to whatever branch its service Settings has configured (currently `main`, matching `render.yaml`). Changing `render.yaml`'s `branch` field alone does NOT retroactively repoint an already-created service — that also has to be changed in the Render dashboard's Settings tab.
 
 ## Known Issues
 
