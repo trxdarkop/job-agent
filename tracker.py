@@ -120,6 +120,25 @@ def save_scores(entries: dict) -> None:
         )
 
 
+def purge_score_cache(keep_prefix: str = "") -> int:
+    """
+    Drop cached match scores that a different scorer generation produced.
+
+    Without this the DB serves a mix of generations — it currently holds rows
+    from before and after the lang_bonus change, so the same corpus renders with
+    two incompatible score scales.
+    """
+    init_db()
+    with _conn() as con:
+        if keep_prefix:
+            cur = con.execute(
+                "DELETE FROM match_scores WHERE resumes_key NOT LIKE ?", (keep_prefix + "%",)
+            )
+        else:
+            cur = con.execute("DELETE FROM match_scores")
+        return cur.rowcount or 0
+
+
 def upsert_jobs(jobs: list[dict]) -> list[dict]:
     """
     Insert new jobs (preserving user-edit fields like notes/status), and bump

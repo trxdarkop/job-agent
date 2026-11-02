@@ -1,3 +1,4 @@
+import hashlib
 import os
 import sys
 import time
@@ -42,12 +43,14 @@ from tracker import (
     upsert_jobs,
 )
 from resume_matcher import (
+    SCORER_VERSION,
     best_resume,
     delete_resume,
     get_skill_gaps,
     load_resumes,
     match_resumes,
     save_resume,
+    scorer_cache_key,
 )
 from vendor_utils import annotate_job_vendor, is_vendor_posting
 
@@ -140,7 +143,17 @@ def _invalidate_job_caches():
 # across reruns/sessions, and the SQLite seed makes cold starts fast too.
 @st.cache_resource(show_spinner=False)
 def _score_memo() -> dict:
-    from tracker import load_score_cache
+    from tracker import load_score_cache, purge_score_cache
+    try:
+        # Drop rows written by an older scorer generation. Without this the DB
+        # serves a mix of score scales — it held 853 rows across two generations
+        # before SCORER_VERSION existed. @st.cache_resource means this runs once
+        # per process, which is exactly the right frequency.
+        purged = purge_score_cache(SCORER_VERSION + ":")
+        if purged:
+            print(f"[scores] purged {purged} stale cached scores (scorer {SCORER_VERSION})")
+    except Exception:
+        pass
     try:
         return load_score_cache()
     except Exception:
@@ -171,11 +184,16 @@ def cached_match_for_job(job_id: str, job_title: str, job_desc: str,
     return None
 
 
-def cached_scores_for_jobs(rows: tuple, resumes_key: str) -> dict:
+def cached_scores_for_jobs(rows: tuple, resumes_key: str, compute: bool = True) -> dict:
     """
     Bulk score jobs, memo-backed: only jobs not seen before are actually
     scored (then persisted in one batch). First render after a fetch pays the
     cost once; every interaction after that is dict lookups.
+
+    compute=False returns ONLY what is already memoised (the memo is seeded from
+    SQLite) and never invokes the scorer. The grouped Browse view uses that to
+    put a match chip on company headers without paying a full scoring pass when
+    the sort doesn't otherwise need one.
     """
     memo = _score_memo()
     out: dict[str, tuple] = {}
@@ -184,6 +202,8 @@ def cached_scores_for_jobs(rows: tuple, resumes_key: str) -> dict:
     for jid, title, desc, company in rows:
         key = (jid, resumes_key)
         hit = memo.get(key)
+        if hit is None and not compute:
+            continue
         if hit is None:
             if resumes is None:
                 resumes = cached_load_resumes()
@@ -1053,6 +1073,13 @@ def sidebar_nav():
             )
 
     st.sidebar.divider()
+    if st.sidebar.button("♻️ Rescore all", use_container_width=True,
+                         help="Clear cached resume-match scores and recompute from scratch"):
+        from tracker import purge_score_cache
+        n = purge_score_cache()
+        _score_memo.clear()
+        st.sidebar.success(f"Cleared {n} cached scores.")
+        st.rerun()
     if st.sidebar.button("🔄 Fetch New Jobs", use_container_width=True, help="Pull latest postings from all sources"):
         with st.spinner("Fetching jobs from all sources — usually 30-60 seconds..."):
             try:
@@ -1349,8 +1376,13 @@ def _render_job_cards(
                     )
             with col_actions:
                 c1, c2, c3 = st.columns(3)
+                # Per-ROW applied state, not just the per-call flag: Browse keeps
+                # jobs you applied to during this session visible in place, and
+                # those must render as applied (Undo) rather than offering Apply
+                # again.
+                row_applied = bool(is_applied) or str(job.get("status")) == "applied"
                 with c1:
-                    if is_applied:
+                    if row_applied:
                         st.link_button("Apply ↗", job["apply_url"],
                                        use_container_width=True,
                                        help="Open posting in new tab")
@@ -1362,15 +1394,19 @@ def _render_job_cards(
                                      help="Marks as applied and opens the posting in a new tab"):
                             set_status(job["id"], "applied")
                             _invalidate_job_caches()
+                            # Keep it in place so the group you're working in
+                            # doesn't reorder out from under you.
+                            st.session_state.setdefault("_just_applied", set()).add(job["id"])
                             st.session_state["_apply_open_url"] = job["apply_url"] or ""
                             st.toast(f"✓ Applied: {job['title']} — {job['company']}")
                             st.rerun()
                 with c2:
-                    if is_applied:
+                    if row_applied:
                         if st.button("Undo", key=f"{key_prefix}undo_{job['id']}",
                                      use_container_width=True, help="Move back to Browse"):
                             set_status(job["id"], "saved")
                             _invalidate_job_caches()
+                            st.session_state.setdefault("_just_applied", set()).discard(job["id"])
                             st.toast("Moved back to Browse.")
                             st.rerun()
                     else:
@@ -1436,19 +1472,350 @@ def _render_job_cards(
                     st.caption(snippet)
 
 
+def _parse_posted(series):
+    """
+    Parse `posted_at` across every ISO shape the sources emit.
+
+    Without an explicit format, pandas 2.x infers ONE format from the first
+    non-null value and coerces everything else to NaT. This column holds four
+    shapes — with/without microseconds, `+00:00` vs `-04:00` offsets, and a few
+    naive values — so on the real table that silently turned 3,870 of 4,339 rows
+    into NaT. Those became `days_old = 999` and were dropped by the day filter,
+    which is why Browse showed ~11% of the database and Greenhouse (1,760 jobs)
+    never appeared at all.
+    """
+    try:
+        out = pd.to_datetime(series, errors="coerce", utc=True, format="ISO8601")
+    except (TypeError, ValueError):
+        # pandas < 2.0 has no ISO8601 token.
+        return pd.to_datetime(series, errors="coerce", utc=True)
+    if len(series) and out.isna().all():
+        return pd.to_datetime(series, errors="coerce", utc=True)
+    return out
+
+
+def _warn_unparsed_dates(posted_dt, label: str = "jobs"):
+    """Surface unreadable dates instead of letting them vanish into days_old=999."""
+    try:
+        n_bad = int(posted_dt.isna().sum())
+    except Exception:
+        return
+    if n_bad:
+        st.caption(f"⚠ {n_bad:,} {label} have an unreadable posted date and are excluded")
+
+
+# ── Company grouping ─────────────────────────────────────────────────────────
+#
+# The Browse list had no per-company limit at render time, so a company with 100
+# open reqs (Boeing 105, Waymo 102, NVIDIA 100) owned several consecutive pages.
+# The fetch-time per_company_cap in aggregator.py does not help — it appends
+# overflow rather than dropping it, and runs per fetch while the DB accumulates.
+# Diversity at fetch, presentation at render: this is the render half.
+
+def _company_slug(company: str) -> str:
+    """Stable, collision-safe id for widget keys. Must not vary by page or sort."""
+    return hashlib.sha1((company or "").encode("utf-8", "ignore")).hexdigest()[:10]
+
+
+def _build_company_groups(filtered, job_scores: dict):
+    """One row per company. Fully vectorized — no per-row apply over ~900 rows."""
+    score_map = {jid: t[1] for jid, t in job_scores.items()}
+    g = filtered.copy()
+    g["_score"] = g["id"].map(score_map).fillna(0.0)
+    g["_scored"] = g["id"].isin(score_map)
+    g["_remote"] = g["work_type"] == "Remote"
+    agg = {
+        "roles": ("id", "count"),
+        "best_score": ("_score", "max"),
+        "n_scored": ("_scored", "sum"),
+        "newest_days": ("days_old", "min"),
+        "oldest_days": ("days_old", "max"),
+        "n_remote": ("_remote", "sum"),
+        "n_sources": ("source", "nunique"),
+    }
+    if "posted_ts" in g.columns:
+        agg["newest_ts"] = ("posted_ts", "max")
+    return g.groupby("company", sort=False).agg(**agg).reset_index()
+
+
+def _order_company_groups(groups, sort_by: str):
+    """Order companies. Returns (df, note). Always ends in `company` so it's total."""
+    note = ""
+    if groups.empty:
+        return groups, note
+
+    if sort_by == "✨ Best match" and groups["n_scored"].sum() == 0:
+        note = ("No resume scores available — companies sorted by newest instead. "
+                "Add a resume on the Resumes page to rank by match.")
+        sort_by = "🆕 Newest"
+
+    if sort_by == "✨ Best match":
+        cols, asc = ["best_score", "newest_days", "roles", "company"], [False, True, False, True]
+    elif sort_by == "🏢 Most roles":
+        cols, asc = ["roles", "best_score", "newest_days", "company"], [False, False, True, True]
+    elif sort_by == "🕒 Oldest":
+        cols, asc = ["oldest_days", "company"], [False, True]
+    else:  # Newest
+        cols, asc = ["newest_days", "best_score", "company"], [True, False, True]
+    return groups.sort_values(cols, ascending=asc, kind="mergesort").reset_index(drop=True), note
+
+
+def _group_header_html(row, company_stats: dict, h1b_stats: dict) -> str:
+    """Company summary line. Inline styles — _build_css is cached and already ~30KB."""
+    company = row.company
+    bits = [f'<span style="font-weight:700;font-size:1.05rem;">{company}</span>',
+            f'<span style="opacity:.75;">{int(row.roles)} '
+            f'{"role" if int(row.roles) == 1 else "roles"}</span>']
+    # Only show a match chip when something in the group was actually scored —
+    # otherwise every unscored company reads as a misleading "0% match".
+    if int(row.n_scored) > 0 and float(row.best_score) > 0:
+        bits.append(_score_chip(float(row.best_score)))
+    cs = company_stats.get(company)
+    if cs:
+        bits.append(_company_chip(cs))
+    h = h1b_stats.get(company)
+    if h:
+        bits.append(_h1b_chip(h))
+    newest_ts = getattr(row, "newest_ts", None)
+    if newest_ts is not None and pd.notna(newest_ts):
+        try:
+            bits.append(f'<span style="opacity:.6;">newest {_rel_time(newest_ts.isoformat())}</span>')
+        except Exception:
+            pass
+    if int(row.n_remote) > 0:
+        bits.append(f'<span style="opacity:.6;">{int(row.n_remote)} remote</span>')
+    return ('<div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;">'
+            + " ".join(bits) + "</div>")
+
+
+def _render_company_group(company, row, jobs_df, job_scores, company_stats, h1b_stats,
+                          is_open: bool, show_all: bool, key_prefix: str = "b_",
+                          inner_cap: int = 10):
+    """
+    One collapsed company row.
+
+    Uses a button + bordered container rather than st.expander on purpose:
+    _render_job_cards already renders st.expander("Description") inside every
+    card, and Streamlit expanders cannot nest. A button also means WE own the
+    open/closed state, so it survives pagination — Streamlit garbage-collects
+    widget state for widgets not rendered on a rerun.
+    """
+    slug = _company_slug(company)
+    with st.container(border=True):
+        c_head, c_btn = st.columns([5, 1.2])
+        with c_head:
+            st.markdown(_group_header_html(row, company_stats, h1b_stats),
+                        unsafe_allow_html=True)
+        with c_btn:
+            label = "Hide" if is_open else f"View {int(row.roles)} ↓"
+            if st.button(label, key=f"{key_prefix}grp_{slug}", use_container_width=True):
+                open_set = st.session_state.setdefault("_browse_open_cos", set())
+                open_set.symmetric_difference_update({company})
+                st.rerun()
+
+        if not is_open:
+            return
+
+        shown = jobs_df if show_all else jobs_df.head(inner_cap)
+        _render_job_cards(shown, job_scores, company_stats, h1b_stats,
+                          key_prefix=key_prefix)
+        if len(jobs_df) > inner_cap and not show_all:
+            if st.button(f"Show all {len(jobs_df)} roles at {company}",
+                         key=f"{key_prefix}all_{slug}", use_container_width=True):
+                st.session_state.setdefault("_browse_showall_cos", set()).add(company)
+                st.rerun()
+
+
+def _pager(page: int, total_pages: int, label: str):
+    """Shared prev/next control. `label` describes the current slice."""
+    if total_pages <= 1:
+        return
+    st.markdown("---")
+    cp, ci, cn = st.columns([1, 3, 1])
+    with cp:
+        if page > 0 and st.button("← Prev", key="pg_prev", use_container_width=True):
+            st.session_state["_browse_page"] = page - 1
+            st.rerun()
+    with ci:
+        st.markdown(f'<div class="page-info">{label}</div>', unsafe_allow_html=True)
+    with cn:
+        if page < total_pages - 1 and st.button("Next →", key="pg_next", use_container_width=True):
+            st.session_state["_browse_page"] = page + 1
+            st.rerun()
+
+
+def _browse_flat_view(filtered, job_scores, company_stats, h1b_stats,
+                      resumes, resumes_key, page_size: int):
+    """The original ungrouped card list, paginated by job."""
+    page = st.session_state.get("_browse_page", 0)
+    total_pages = max(1, (len(filtered) + page_size - 1) // page_size)
+    page = min(page, total_pages - 1)
+    page_df = filtered.iloc[page * page_size: (page + 1) * page_size]
+
+    # Lazy: score & H1B-resolve only the visible page when not already done globally.
+    page_scores = dict(job_scores)
+    page_h1b = dict(h1b_stats)
+    if resumes and not page_df.empty:
+        for _, j in page_df.iterrows():
+            if j["id"] not in page_scores:
+                ms = cached_match_for_job(
+                    j["id"], j["title"], j.get("description_snippet") or "",
+                    j["company"], resumes_key,
+                )
+                if ms:
+                    page_scores[j["id"]] = ms
+    for c in page_df["company"].dropna().unique():
+        if c not in page_h1b:
+            s = cached_h1b_for_company(c)
+            if s:
+                page_h1b[c] = s
+
+    _render_job_cards(page_df, page_scores, company_stats, page_h1b, key_prefix="b_")
+    _pager(page, total_pages,
+           f"Page {page + 1} of {total_pages} · "
+           f"{page * page_size + 1}–{min((page + 1) * page_size, len(filtered))} "
+           f"of {len(filtered)} jobs")
+
+
+def _browse_grouped_view(filtered, job_scores, company_stats, h1b_stats,
+                         resumes, resumes_key, sort_by: str, per_page: int):
+    """
+    One collapsed row per company, paginated by COMPANY.
+
+    This is what stops a single employer owning several consecutive pages:
+    page 1 now shows `per_page` distinct companies rather than `per_page` reqs
+    from whichever company happened to sort first.
+    """
+    if filtered.empty:
+        _render_job_cards(filtered, job_scores, company_stats, h1b_stats, key_prefix="b_")
+        return
+
+    groups, order_note = _order_company_groups(
+        _build_company_groups(filtered, job_scores), sort_by)
+    if order_note:
+        st.caption(f"ℹ️ {order_note}")
+
+    total_pages = max(1, (len(groups) + per_page - 1) // per_page)
+    page = min(st.session_state.get("_browse_page", 0), total_pages - 1)
+    page_groups = groups.iloc[page * per_page: (page + 1) * per_page]
+    page_cos = page_groups["company"].tolist()
+
+    open_set = st.session_state.setdefault("_browse_open_cos", set())
+    showall = st.session_state.setdefault("_browse_showall_cos", set())
+    # A page holding a single company is pointless to collapse.
+    if len(page_cos) == 1:
+        open_set.add(page_cos[0])
+    open_cos = [c for c in page_cos if c in open_set]
+
+    c_exp, c_col, _sp = st.columns([1.2, 1.2, 4])
+    with c_exp:
+        if st.button("Expand all", key="b_grp_expand_all", use_container_width=True):
+            open_set.update(page_cos)
+            st.rerun()
+    with c_col:
+        if st.button("Collapse all", key="b_grp_collapse_all", use_container_width=True):
+            open_set.difference_update(page_cos)
+            st.rerun()
+
+    # Score / H1B-resolve ONLY what is actually expanded. All collapsed ⇒ no work.
+    page_scores = dict(job_scores)
+    if resumes and open_cos:
+        open_jobs = filtered[filtered["company"].isin(open_cos)]
+        for _, j in open_jobs.iterrows():
+            if j["id"] not in page_scores:
+                ms = cached_match_for_job(
+                    j["id"], j["title"], j.get("description_snippet") or "",
+                    j["company"], resumes_key,
+                )
+                if ms:
+                    page_scores[j["id"]] = ms
+
+    # Header chips need H1B for the page's companies only — cached_h1b_for_company
+    # is get_cached_only, so this never makes an HTTP request.
+    page_h1b = dict(h1b_stats)
+    for c in page_cos:
+        if c not in page_h1b:
+            s = cached_h1b_for_company(c)
+            if s:
+                page_h1b[c] = s
+
+    by_company = {c: d for c, d in filtered[filtered["company"].isin(page_cos)].groupby("company")}
+    for row in page_groups.itertuples(index=False):
+        _render_company_group(
+            row.company, row, by_company.get(row.company, filtered.head(0)),
+            page_scores, company_stats, page_h1b,
+            is_open=row.company in open_set,
+            show_all=row.company in showall,
+            key_prefix="b_",
+        )
+
+    lo = page * per_page + 1
+    hi = min((page + 1) * per_page, len(groups))
+    _pager(page, total_pages,
+           f"Page {page + 1} of {total_pages} · companies {lo}–{hi} of {len(groups)} "
+           f"· {len(filtered)} jobs")
+
+
+def _sort_jobs(filtered, sort_by: str, job_scores: dict):
+    """
+    Sort the job list deterministically. Returns (df, note).
+
+    Two bugs this replaces:
+      * "Best match" used to be guarded by `and job_scores`, so with no resumes
+        loaded the branch was skipped entirely and the list stayed in raw SQL
+        order while the UI still claimed to be ranking by match. It now falls
+        back to Newest and returns a `note` the caller shows.
+      * Date sorts ordered on the integer `days_old` alone, so every job posted
+        the same day tied and pandas' unstable quicksort reshuffled them on
+        every rerun. `id` is the primary key, so including it makes the sort key
+        total and the order reproducible.
+    """
+    note = ""
+    if filtered.empty:
+        return filtered, note
+
+    if sort_by == "✨ Best match":
+        if job_scores:
+            score_map = {jid: t[1] for jid, t in job_scores.items()}
+            return (
+                filtered.assign(_score=filtered["id"].map(score_map).fillna(0.0))
+                .sort_values(["_score", "days_old", "id"],
+                             ascending=[False, True, True], kind="mergesort")
+                .drop(columns="_score")
+                .reset_index(drop=True)
+            ), note
+        note = ("No resume scores available — sorted by newest instead. "
+                "Add a resume on the Resumes page to rank by match.")
+        sort_by = "🆕 Newest"
+
+    ascending = sort_by != "🕒 Oldest"
+    cols = ["days_old", "id"]
+    if "posted_ts" in filtered.columns:
+        cols = ["days_old", "posted_ts", "id"]
+        asc = [ascending, not ascending, True]
+    else:
+        asc = [ascending, True]
+    return filtered.sort_values(cols, ascending=asc, kind="mergesort",
+                                na_position="last").reset_index(drop=True), note
+
+
 def page_browse():
     st.markdown('<p class="gradient-header">🔍 Browse Jobs</p>', unsafe_allow_html=True)
     st.markdown('<p class="page-subtitle">Filtered tech roles, ranked by match against your resumes.</p>',
                 unsafe_allow_html=True)
 
     # ── Search + sort row ──
-    col_search, col_sort = st.columns([3, 1])
+    col_search, col_sort, col_group = st.columns([3, 1.2, 1])
     with col_search:
         search_query = st.text_input("Search", placeholder="🔎  Python, React, remote, Stripe…",
                                       key="search_input", label_visibility="collapsed")
     with col_sort:
-        sort_by = st.selectbox("Sort", ["✨ Best match", "🆕 Newest", "🕒 Oldest"],
+        sort_by = st.selectbox("Sort", ["✨ Best match", "🆕 Newest", "🕒 Oldest", "🏢 Most roles"],
                                 key="sort_by", label_visibility="collapsed")
+    with col_group:
+        group_mode = st.toggle("Group by company", value=True, key="browse_group_mode",
+                               help="One row per company so a single employer with 100 open "
+                                    "roles can't fill the whole page")
 
     if search_query:
         all_jobs = cached_search_jobs(search_query)
@@ -1490,12 +1857,15 @@ def page_browse():
     now = datetime.now(timezone.utc)
 
     # Vectorized days-old: ~50x faster than per-row apply for typical 200-row DataFrames.
-    posted_dt = pd.to_datetime(df["posted_at"], errors="coerce", utc=True)
+    posted_dt = _parse_posted(df["posted_at"])
     days_delta = (now - posted_dt).dt.days
     df["days_old"] = days_delta.fillna(999).astype(int)
+    # Keep the real timestamp: sources emit mixed ISO shapes (…Z, …+00:00, naive),
+    # so the raw string sorts wrong, and `days_old` alone ties every same-day job.
+    df["posted_ts"] = posted_dt
     company_stats = cached_company_stats()
     resumes = cached_load_resumes()
-    resumes_key = "|".join(sorted(resumes.keys())) if resumes else ""
+    resumes_key = scorer_cache_key(resumes)
 
     # ── Split: applied vs browse ──
     df_applied = df[df["status"] == "applied"].reset_index(drop=True)
@@ -1514,17 +1884,29 @@ def page_browse():
         mask &= df["status"] == "saved"
     if not include_vendors:
         mask &= df["is_vendor"] != 1
-    mask &= df["status"] != "applied"
+    # Keep jobs you applied to during THIS session visible where they are.
+    # Dropping them immediately made the company's best job disappear, which
+    # lowered that group's match score and teleported the whole group off the
+    # page you were working on. They render as applied (with Undo) and clear on
+    # the next fetch/filter change.
+    just_applied = st.session_state.setdefault("_just_applied", set())
+    mask &= (df["status"] != "applied") | df["id"].isin(just_applied)
     filtered = df[mask].reset_index(drop=True)
 
     # ── Match scores — only compute eagerly when filter or sort needs them ──
     # Otherwise scores are computed lazily for the visible page after pagination.
     need_all_scores = bool(resumes) and (sort_by == "✨ Best match" or min_match > 0)
     job_scores: dict[str, tuple[str, float, dict]] = {}
-    if need_all_scores and not filtered.empty:
+    if resumes and not filtered.empty:
         sub = filtered[["id", "title", "description_snippet", "company"]].fillna("")
         rows = tuple(sub.itertuples(index=False, name=None))
-        job_scores = cached_scores_for_jobs(rows, resumes_key)
+        if need_all_scores:
+            with st.spinner(f"Scoring {len(filtered):,} jobs against your resumes…"):
+                job_scores = cached_scores_for_jobs(rows, resumes_key)
+        else:
+            # Free: memo/SQLite hits only, no scoring. Gives company headers a
+            # match chip and makes "High match" a real number on date sorts.
+            job_scores = cached_scores_for_jobs(rows, resumes_key, compute=False)
 
     if min_match > 0 and job_scores:
         kept_ids = [jid for jid, (_n, score, _d) in job_scores.items()
@@ -1532,9 +1914,11 @@ def page_browse():
         filtered = filtered[filtered["id"].isin(kept_ids)].reset_index(drop=True)
 
     if hide_ghost:
-        filtered = filtered[filtered["company"].apply(
-            lambda c: company_stats.get(c, {}).get("velocity") not in ("ghost", "single")
-        )].reset_index(drop=True)
+        # Vectorized map, not per-row apply — this runs over ~900 rows every rerun.
+        vel_map = {c: (s or {}).get("velocity") for c, s in company_stats.items()}
+        filtered = filtered[
+            ~filtered["company"].map(vel_map).isin(("ghost", "single"))
+        ].reset_index(drop=True)
 
     # ── H1B sponsorship signals — cached only (no blocking HTTP on render) ──
     # Only resolve H1B for companies we actually need: either the sponsor filter is on
@@ -1547,38 +1931,55 @@ def page_browse():
             s = cached_h1b_for_company(c)
             if s:
                 h1b_stats[c] = s
-        filtered = filtered[filtered["company"].apply(
-            lambda c: (h1b_stats.get(c, {}).get("total", 0) or 0) > 0
-        )].reset_index(drop=True)
+        h1b_total = {c: (s or {}).get("total", 0) or 0 for c, s in h1b_stats.items()}
+        filtered = filtered[
+            filtered["company"].map(h1b_total).fillna(0) > 0
+        ].reset_index(drop=True)
 
     # ── Sort ──
-    if sort_by == "✨ Best match" and job_scores:
-        filtered = filtered.assign(
-            _score=filtered["id"].map(lambda i: job_scores.get(i, (None, 0, None))[1])
-        ).sort_values("_score", ascending=False).drop(columns="_score").reset_index(drop=True)
-    elif sort_by == "🆕 Newest":
-        filtered = filtered.sort_values("days_old", ascending=True).reset_index(drop=True)
-    elif sort_by == "🕒 Oldest":
-        filtered = filtered.sort_values("days_old", ascending=False).reset_index(drop=True)
+    filtered, sort_note = _sort_jobs(filtered, sort_by, job_scores)
 
     # ── Hero stats row ──
-    total = len(df)
+    # Every number here reads from `filtered`, i.e. what you can actually browse.
+    # These used to read from `df` (the whole table), which is why the header said
+    # "of 4130 total" next to a list that could only ever show a few hundred, and
+    # why Remote % never moved when you changed a filter.
     visible = len(filtered)
-    remote_count = (df["work_type"] == "Remote").sum()
-    remote_pct = int(remote_count / total * 100) if total else 0
-    high_match = sum(1 for _, (_n, s, _d) in job_scores.items() if s >= 0.7) if job_scores else None
+    company_count = int(filtered["company"].nunique()) if visible else 0
+    remote_pct = int((filtered["work_type"] == "Remote").sum() / visible * 100) if visible else 0
+
+    high_match = None
+    if job_scores:
+        # Intersect with the FINAL filtered set. The job_scores snapshot is taken
+        # before min-match / hide-ghost / H1B run, so without this it counts jobs
+        # that are no longer in the list.
+        live_ids = set(filtered["id"])
+        high_match = sum(1 for jid, (_n, s, _d) in job_scores.items()
+                         if jid in live_ids and s >= 0.7)
+
+    st.markdown(
+        f'<div style="font-size:1.35rem;font-weight:700;margin:2px 0 2px 0;">'
+        f'{visible:,} jobs · {company_count:,} companies</div>',
+        unsafe_allow_html=True,
+    )
+    st.caption(f"under current filters — {len(df):,} jobs from "
+               f"{df['company'].nunique():,} companies in the database")
+    _warn_unparsed_dates(posted_dt)
+    if sort_note:
+        st.caption(f"ℹ️ {sort_note}")
 
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Visible", f"{visible}", delta=f"of {total} total" if visible != total else None)
-    m2.metric("Remote %", f"{remote_pct}%")
+    m1.metric("Remote %", f"{remote_pct}%")
     if high_match is not None:
-        m3.metric("High match", f"{high_match}", help="Jobs with ≥70% resume match")
+        m2.metric("High match", f"{high_match:,}",
+                  help="Jobs with ≥70% resume match, after all filters")
     else:
-        m3.metric("High match", "—", help="Sort by ✨ Best match or set Min match score to compute")
-    m4.metric("Sources", f"{df['source'].nunique()}")
+        m2.metric("High match", "—", help="Sort by ✨ Best match or set Min match score to compute")
+    m3.metric("Sources", f"{filtered['source'].nunique() if visible else 0}")
+    m4.metric("Saved", f"{int((filtered['status'] == 'saved').sum()) if visible else 0}")
 
-    # Source pill row (compact)
-    source_counts = df["source"].value_counts()
+    # Source pill row (compact) — also from `filtered`, so it matches the list.
+    source_counts = filtered["source"].value_counts() if visible else pd.Series(dtype=int)
     pills_html = " ".join(
         f'<span class="stat-pill">{_source_badge(src)} {cnt}</span>'
         for src, cnt in source_counts.items()
@@ -1613,6 +2014,69 @@ def page_browse():
     # ── Tabs ──
     applied_label = f"📤 Applied ({applied_count})" if applied_count else "📤 Applied"
 
+
+    tab_browse, tab_applied = st.tabs(["🔍 Browse", applied_label])
+
+    with tab_browse:
+        PAGE_SIZE = 12
+        # Grouping is wrong for a narrow search: 6 results across 6 companies
+        # would become 6 collapsed rows that each need a click. Flatten those.
+        effective_group = group_mode and not (search_query and len(filtered) <= PAGE_SIZE)
+
+        # Reset paging + expansion when the result set changes. The multiselects
+        # are tuple(sorted(...)) because st.multiselect preserves CLICK order, so
+        # the old list repr changed when you merely reordered the same choices —
+        # which spuriously reset the page.
+        filter_sig = "|".join(map(str, [
+            search_query, days_filter,
+            tuple(sorted(sel_sources)), tuple(sorted(sel_exp)), tuple(sorted(sel_work)),
+            show_saved_only, include_vendors, min_match, hide_ghost, only_h1b_sponsors,
+            sort_by, effective_group,
+        ]))
+        if st.session_state.get("_browse_sig") != filter_sig:
+            st.session_state["_browse_sig"] = filter_sig
+            st.session_state["_browse_page"] = 0
+            st.session_state["_browse_open_cos"] = set()
+            st.session_state["_browse_showall_cos"] = set()
+
+        if effective_group:
+            _browse_grouped_view(filtered, job_scores, company_stats, h1b_stats,
+                                 resumes, resumes_key, sort_by, PAGE_SIZE)
+        else:
+            _browse_flat_view(filtered, job_scores, company_stats, h1b_stats,
+                              resumes, resumes_key, PAGE_SIZE)
+
+    with tab_applied:
+        # Score & H1B-resolve only when applied tab actually has rows.
+        applied_scores: dict[str, tuple[str, float, dict]] = {}
+        applied_h1b: dict[str, dict] = {}
+        if not df_applied.empty:
+            if resumes:
+                for _, j in df_applied.iterrows():
+                    ms = cached_match_for_job(
+                        j["id"], j["title"], j.get("description_snippet") or "",
+                        j["company"], resumes_key,
+                    )
+                    if ms:
+                        applied_scores[j["id"]] = ms
+            for c in df_applied["company"].dropna().unique():
+                s = cached_h1b_for_company(c)
+                if s:
+                    applied_h1b[c] = s
+        _render_job_cards(df_applied, applied_scores, company_stats, applied_h1b,
+                          key_prefix="a_", is_applied=True, highlight_id="")
+
+
+def _flush_apply_url():
+    """
+    Open a pending posting URL in a background tab.
+
+    Lives at module level and is called from main() after the page dispatch.
+    It used to sit inside page_browse, but the Apply button that sets
+    _apply_open_url is in _render_job_cards, which Vendors and Applied also
+    use — so clicking Apply there marked the job applied and opened nothing,
+    then fired a stale URL on the next visit to Browse.
+    """
     # After Apply click: open the posting URL in a new BACKGROUND tab.
     # Strategy: dispatch a synthetic Ctrl+Click on a hidden anchor in the parent
     # document. Browsers honor the modifier key on a programmatic click of an
@@ -1680,78 +2144,6 @@ def page_browse():
         </script>
         """, height=0)
 
-    tab_browse, tab_applied = st.tabs(["🔍 Browse", applied_label])
-
-    with tab_browse:
-        # Pagination — reset when filters change
-        PAGE_SIZE = 12
-        filter_sig = f"{search_query}|{days_filter}|{sel_sources}|{sel_exp}|{sel_work}|{show_saved_only}|{include_vendors}|{min_match}|{hide_ghost}|{only_h1b_sponsors}|{sort_by}"
-        if st.session_state.get("_browse_sig") != filter_sig:
-            st.session_state["_browse_sig"] = filter_sig
-            st.session_state["_browse_page"] = 0
-        page = st.session_state.get("_browse_page", 0)
-        total_pages = max(1, (len(filtered) + PAGE_SIZE - 1) // PAGE_SIZE)
-        page = min(page, total_pages - 1)
-        page_df = filtered.iloc[page * PAGE_SIZE: (page + 1) * PAGE_SIZE]
-
-        # Lazy: score & H1B-resolve only the visible page when not already done globally.
-        page_scores = dict(job_scores)
-        page_h1b = dict(h1b_stats)
-        if resumes and not page_df.empty:
-            for _, j in page_df.iterrows():
-                if j["id"] not in page_scores:
-                    ms = cached_match_for_job(
-                        j["id"], j["title"], j.get("description_snippet") or "",
-                        j["company"], resumes_key,
-                    )
-                    if ms:
-                        page_scores[j["id"]] = ms
-        for c in page_df["company"].dropna().unique():
-            if c not in page_h1b:
-                s = cached_h1b_for_company(c)
-                if s:
-                    page_h1b[c] = s
-
-        _render_job_cards(page_df, page_scores, company_stats, page_h1b, key_prefix="b_")
-
-        if total_pages > 1:
-            st.markdown("---")
-            cp, ci, cn = st.columns([1, 3, 1])
-            with cp:
-                if page > 0 and st.button("← Prev", key="pg_prev", use_container_width=True):
-                    st.session_state["_browse_page"] = page - 1
-                    st.rerun()
-            with ci:
-                st.markdown(
-                    f'<div class="page-info">Page {page + 1} of {total_pages} '
-                    f'· {page * PAGE_SIZE + 1}–{min((page + 1) * PAGE_SIZE, len(filtered))} of {len(filtered)} jobs</div>',
-                    unsafe_allow_html=True,
-                )
-            with cn:
-                if page < total_pages - 1 and st.button("Next →", key="pg_next", use_container_width=True):
-                    st.session_state["_browse_page"] = page + 1
-                    st.rerun()
-
-    with tab_applied:
-        # Score & H1B-resolve only when applied tab actually has rows.
-        applied_scores: dict[str, tuple[str, float, dict]] = {}
-        applied_h1b: dict[str, dict] = {}
-        if not df_applied.empty:
-            if resumes:
-                for _, j in df_applied.iterrows():
-                    ms = cached_match_for_job(
-                        j["id"], j["title"], j.get("description_snippet") or "",
-                        j["company"], resumes_key,
-                    )
-                    if ms:
-                        applied_scores[j["id"]] = ms
-            for c in df_applied["company"].dropna().unique():
-                s = cached_h1b_for_company(c)
-                if s:
-                    applied_h1b[c] = s
-        _render_job_cards(df_applied, applied_scores, company_stats, applied_h1b,
-                          key_prefix="a_", is_applied=True, highlight_id="")
-
 
 def page_vendors():
     st.markdown('<p class="gradient-header">Vendors</p>', unsafe_allow_html=True)
@@ -1783,7 +2175,7 @@ def page_vendors():
     vendor_df["vendor_display"] = vendor_df["vendor_name"].astype(str).str.strip()
     vendor_df.loc[vendor_df["vendor_display"] == "", "vendor_display"] = vendor_df["company"]
 
-    posted_dt = pd.to_datetime(vendor_df["posted_at"], errors="coerce", utc=True)
+    posted_dt = _parse_posted(vendor_df["posted_at"])
     vendor_df["days_old"] = (
         datetime.now(timezone.utc) - posted_dt
     ).dt.days.fillna(999).astype(int)
@@ -1887,7 +2279,7 @@ def page_vendors():
     with tab_jobs:
         company_stats = cached_company_stats()
         resumes = cached_load_resumes()
-        resumes_key = "|".join(sorted(resumes.keys())) if resumes else ""
+        resumes_key = scorer_cache_key(resumes)
 
         PAGE_SIZE = 12
         filter_sig = f"{search_query}|{sort_by}|{days_filter}|{sel_vendors}|{sel_sources}|{sel_work}|{hide_applied}"
@@ -2322,6 +2714,10 @@ def main():
         page_follow_ups()
     elif page == "📄 Resumes":
         page_resumes()
+
+    # Runs whichever page rendered, so Apply works from Vendors and the
+    # Applied tab too — not just Browse.
+    _flush_apply_url()
 
     # Attribution footer for sources
     st.sidebar.divider()
