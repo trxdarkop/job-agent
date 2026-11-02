@@ -26,7 +26,7 @@ python main.py dashboard                   # http://localhost:8502
 
 1. Go to https://render.com → sign in with GitHub (grant access to this repo).
 2. **New + → Blueprint** → select `job-agent` — Render reads `render.yaml`
-   and autofills everything (branch `cloud-deploy`, Streamlit start command).
+   and autofills everything (branch `main`, Streamlit start command).
    Or use **New + → Web Service** and set:
    - Build: `pip install -r requirements.txt`
    - Start: `streamlit run dashboard.py --server.port $PORT --server.address 0.0.0.0 --server.headless true`
