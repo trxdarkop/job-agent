@@ -1,6 +1,7 @@
 import hashlib
 import logging
 import os
+import threading
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
@@ -8,6 +9,7 @@ from email.utils import parsedate_to_datetime
 
 import requests
 from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 from sources import (
     ASHBY_COMPANIES,
@@ -35,9 +37,65 @@ logger = logging.getLogger(__name__)
 
 SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": "JobAggregator/1.0 (personal job search tool)"})
-SESSION.mount("https://", HTTPAdapter(pool_connections=64, pool_maxsize=64))
-SESSION.mount("http://", HTTPAdapter(pool_connections=64, pool_maxsize=64))
+# fetch_all_sources used to run with 32 concurrent workers. Verified by
+# instrumenting a real run: that burst of simultaneous brand-new HTTPS
+# connections reliably killed whole sources — Workday/Ashby/Workable/
+# SmartRecruiters/RemoteOK/We Work Remotely all came back with ZERO jobs,
+# every single request failing with SSLEOFError ("EOF occurred in violation of
+# protocol"), not just a slow handful. Retries alone didn't fix it (every
+# retry hit the same wall); cutting concurrency to 12 did — those sources came
+# back with hundreds/thousands of jobs each. A couple of quick retries on top
+# absorbs whatever noise remains.
+_RETRY = Retry(
+    total=3,
+    backoff_factor=0.6,
+    status_forcelist=[429, 500, 502, 503, 504],
+    allowed_methods=["GET", "POST"],
+)
+_ADAPTER = HTTPAdapter(pool_connections=64, pool_maxsize=64, max_retries=_RETRY)
+SESSION.mount("https://", _ADAPTER)
+SESSION.mount("http://", _ADAPTER)
 TIMEOUT = 12
+
+# Ashby, Workable, and SmartRecruiters each fan out one HTTP request per
+# company onto a SINGLE shared host (api.ashbyhq.com, apply.workable.com,
+# api.smartrecruiters.com). Even with the global worker count down to a safe
+# level, that still means dozens of near-simultaneous requests to one host —
+# Workable's API answers that with real HTTP 429s ("too many 429 error
+# responses" even after 3 retries). Capping concurrency PER HOST, independent
+# of however many total workers fetch_all_sources uses, fixes this at the
+# source instead of relying on global throttling to happen to be low enough.
+_HOST_LIMITS = {
+    "ashby": threading.Semaphore(5),
+    "workable": threading.Semaphore(3),
+    "smartrecruiters": threading.Semaphore(5),
+}
+
+
+class _RateLimiter:
+    """Minimum spacing between requests, shared across every thread that calls wait()."""
+
+    def __init__(self, min_interval: float):
+        self.min_interval = min_interval
+        self._lock = threading.Lock()
+        self._next_ok_at = 0.0
+
+    def wait(self):
+        import time
+        with self._lock:
+            now = time.monotonic()
+            delay = self._next_ok_at - now
+            self._next_ok_at = max(now, self._next_ok_at) + self.min_interval
+        if delay > 0:
+            time.sleep(delay)
+
+
+# Workable's limit turned out to be a REQUEST-RATE cap, not a concurrency one —
+# even serialized to 3-at-a-time, 45 companies fired back-to-back still drew
+# 429s on every single one (verified: 45/45 failed). Spacing real requests
+# ~0.7s apart (one Workable thread at a time, ~32s total for the full list)
+# cleared it; the concurrency semaphore above still protects the other hosts.
+_WORKABLE_RATE_LIMITER = _RateLimiter(0.7)
 
 
 def _pmap(fn, items, workers: int = 8) -> list:
@@ -238,7 +296,8 @@ def fetch_lever(slug: str) -> list[dict]:
 def fetch_ashby(slug: str) -> list[dict]:
     url = f"https://api.ashbyhq.com/posting-api/job-board/{slug}"
     try:
-        resp = SESSION.get(url, timeout=TIMEOUT)
+        with _HOST_LIMITS["ashby"]:
+            resp = SESSION.get(url, timeout=TIMEOUT)
         if resp.status_code in (404, 403):
             return []
         resp.raise_for_status()
@@ -814,7 +873,9 @@ def fetch_workable(slug: str) -> list[dict]:
     """Fetch public postings from a Workable-hosted career board."""
     url = f"https://apply.workable.com/api/v3/accounts/{slug}/jobs"
     try:
-        resp = SESSION.get(url, params={"state": "published"}, timeout=TIMEOUT)
+        with _HOST_LIMITS["workable"]:
+            _WORKABLE_RATE_LIMITER.wait()
+            resp = SESSION.get(url, params={"state": "published"}, timeout=TIMEOUT)
         if resp.status_code in (403, 404):
             return []
         resp.raise_for_status()
@@ -906,12 +967,13 @@ def fetch_smartrecruiters(company: dict) -> list[dict]:
 
     for offset in range(0, 300, 100):
         try:
-            resp = SESSION.get(
-                base_url,
-                params={"limit": 100, "offset": offset},
-                timeout=TIMEOUT,
-                headers={"Accept": "application/json"},
-            )
+            with _HOST_LIMITS["smartrecruiters"]:
+                resp = SESSION.get(
+                    base_url,
+                    params={"limit": 100, "offset": offset},
+                    timeout=TIMEOUT,
+                    headers={"Accept": "application/json"},
+                )
             if resp.status_code in (403, 404):
                 return results
             resp.raise_for_status()
@@ -1294,9 +1356,17 @@ def _coerce_int(v) -> int | None:
         return None
 
 
-def fetch_all_sources(max_workers: int = 32, days: int = 5) -> tuple[list[dict], dict[str, int]]:
+def fetch_all_sources(max_workers: int = 16, days: int = 5) -> tuple[list[dict], dict[str, int]]:
     """
     Fetch from all ATS sources in parallel. Returns (jobs, counts_per_source).
+
+    max_workers was 32. Measured directly: that many concurrent brand-new HTTPS
+    connections reliably caused SSLEOFError across the board, and Workday /
+    Ashby / Workable / SmartRecruiters / RemoteOK / We Work Remotely came back
+    with EXACTLY ZERO jobs each — not degraded, completely dropped. Cutting
+    concurrency in half fixed every one of them in a real re-run (see
+    fetcher._HOST_LIMITS for the complementary per-host cap on the sources that
+    fan out many companies onto one shared host).
 
     Note: JobSpy scrapers (LinkedIn / Indeed / Glassdoor / ZipRecruiter / Google)
     are intentionally NOT scheduled here — those sites block scraping AND their

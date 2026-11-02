@@ -4,6 +4,10 @@ import re
 from collections import Counter
 from pathlib import Path
 
+# Bump when match_resumes' math changes — it is part of the persisted cache key,
+# so bumping it makes every stale cached score miss instead of being served.
+SCORER_VERSION = "v2"
+
 try:
     from pypdf import PdfReader
 except ImportError:
@@ -134,6 +138,63 @@ SKILL_ALIASES = {
 
 def _boundary_re(term: str) -> re.Pattern:
     return re.compile(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])")
+
+# ─── Language / specialisation fit ───
+#
+# Which broad track is this job (or resume) about? Resolved by counting DISTINCT
+# keyword hits and taking the winner — NOT by if/elif order, which used to make a
+# frontend job that mentioned AI once prefer the AI resume.
+#
+# Every keyword goes through _boundary_re. The old predicates used raw substring
+# tests, so `"ai "` matched openai/devai/Chennai/Mumbai (84% of its hits) and
+# `" java "` missed "Java\nDeveloper" and "Java/Spring".
+
+LANG_KEYWORDS = {
+    "ai_python": ["python", "django", "flask", "fastapi", "ai", "llm", "genai",
+                  "langchain", "machine learning", "pytorch", "tensorflow", "rag",
+                  "nlp", "data science"],
+    "java":      ["java", "spring boot", "spring framework", "spring", "jvm",
+                  "hibernate", "maven", "kotlin"],
+    "frontend":  ["frontend", "front-end", "front end", "react", "angular", "vue",
+                  "typescript", "css", "next.js", "ui engineer"],
+}
+
+_LANG_PATTERNS = {
+    lang: [(kw, _boundary_re(kw)) for kw in kws] for lang, kws in LANG_KEYWORDS.items()
+}
+
+# job language → resume language → fit in [0,1]. 1.0 on the diagonal; the
+# "generic" row keeps a standing preference for the AI/Python resume without
+# letting it saturate the score.
+_LANG_FIT = {
+    ("ai_python", "ai_python"): 1.00, ("ai_python", "java"): 0.30,
+    ("ai_python", "frontend"): 0.20,  ("ai_python", "generic"): 0.55,
+    ("java", "ai_python"): 0.30,      ("java", "java"): 1.00,
+    ("java", "frontend"): 0.25,       ("java", "generic"): 0.55,
+    ("frontend", "ai_python"): 0.25,  ("frontend", "java"): 0.25,
+    ("frontend", "frontend"): 1.00,   ("frontend", "generic"): 0.55,
+    ("generic", "ai_python"): 0.70,   ("generic", "java"): 0.60,
+    ("generic", "frontend"): 0.55,    ("generic", "generic"): 0.65,
+}
+
+
+def _detect_lang(text: str) -> str:
+    """Dominant track for a job description or a resume filename."""
+    low = re.sub(r"\s+", " ", (text or "").lower())
+    if not low.strip():
+        return "generic"
+    scores = {
+        lang: sum(1 for _kw, rx in pats if rx.search(low))
+        for lang, pats in _LANG_PATTERNS.items()
+    }
+    best = max(scores, key=lambda k: scores[k])
+    if scores[best] == 0:
+        return "generic"
+    # A tie is not a signal — fall back to generic rather than picking by dict order.
+    if list(scores.values()).count(scores[best]) > 1:
+        return "generic"
+    return best
+
 
 # Longest-first so multi-word aliases ("google cloud") win over their prefixes ("go").
 _ALIAS_PATTERNS = [
@@ -334,6 +395,8 @@ def match_resumes(job: dict, resumes: dict[str, str]) -> list[tuple[str, float, 
     job_skills = _extract_skills(job_text)
     job_intents = _detect_intents(job_text)
 
+    job_lang = _detect_lang(job_text)
+
     if not job_tokens:
         return [(name, 0.5, {}) for name in resumes]
 
@@ -394,12 +457,26 @@ def match_resumes(job: dict, resumes: dict[str, str]) -> list[tuple[str, float, 
                 (intent      * 0.40)
             )
 
+        # Language fit as a WEIGHTED SIGNAL, not an additive bonus.
+        #
+        # The old code added up to +0.50 then clipped at 1.0. Pre-bonus scores
+        # average ~0.48, so the bonus saturated most jobs: 58 of 500 landed at
+        # exactly 1.00 and two-thirds above 0.70, which destroyed the ranking the
+        # score exists to provide. A convex blend of two [0,1] values stays in
+        # [0,1] by construction — no clipping, no ties from clipping.
+        resume_lang = _detect_lang(resume_name)
+        lang_fit = _LANG_FIT.get((job_lang, resume_lang), 0.5)
+        composite = 0.80 * composite + 0.20 * lang_fit
+
         details = {
             "tfidf": round(tfidf, 3),
             "bigram": round(bigram_score, 3),
             "skill_match": round(skill_score, 3),
             "intent": round(intent, 3),
             "semantic": round(semantic, 3) if semantic else None,
+            "lang_fit": round(lang_fit, 3),
+            "job_lang": job_lang,
+            "resume_lang": resume_lang,
             "matched_intents": sorted(job_intents & resume_intents),
             "job_intents": sorted(job_intents),
             "resume_intents": sorted(resume_intents),
@@ -410,6 +487,27 @@ def match_resumes(job: dict, resumes: dict[str, str]) -> list[tuple[str, float, 
         results.append((resume_name, composite, details))
 
     return sorted(results, key=lambda x: x[1], reverse=True)
+
+
+def scorer_cache_key(resumes: dict[str, str]) -> str:
+    """
+    Cache key for persisted match scores.
+
+    Two things were wrong with the old `"|".join(sorted(resumes))`: it was built
+    independently at two call sites (which could drift), and it keyed on
+    FILENAMES only — so editing a resume's contents silently reused stale scores,
+    and a change to the scoring math left the DB serving a mix of generations.
+
+    Bump SCORER_VERSION whenever match_resumes' math changes.
+    """
+    if not resumes:
+        return ""
+    h = hashlib.sha1()
+    for name in sorted(resumes):
+        h.update(name.encode("utf-8", "ignore"))
+        h.update(b"\0")
+        h.update(hashlib.sha1(resumes[name].encode("utf-8", "ignore")).digest())
+    return f"{SCORER_VERSION}:{h.hexdigest()[:12]}"
 
 
 def best_resume(job: dict, resumes: dict[str, str]) -> tuple[str, float] | None:

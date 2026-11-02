@@ -5,6 +5,6 @@ __pycache__/
 *.sqlite3
 *.docx
 *.log
-=0.30.0
-nul
 scratch/
+pip/
+_archive_removed_autoapply/

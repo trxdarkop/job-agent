@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import logging
 import re
 
@@ -99,6 +100,22 @@ def _dedup(jobs: list[dict]) -> list[dict]:
     return out
 
 
+def _safe_posted_at_key(j: dict):
+    """Normalize posted_at datetime for safe sorting across naive and aware datetimes."""
+    dt = j.get("posted_at")
+    if not dt:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    if isinstance(dt, str):
+        try:
+            dt = datetime.fromisoformat(dt.replace("Z", "+00:00"))
+        except Exception:
+            return datetime.min.replace(tzinfo=timezone.utc)
+    if dt.tzinfo is None:
+        # Naive datetime → assume UTC
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
 def aggregate(max_results: int = 1000, days: int = 14, per_company_cap: int = 40) -> tuple[list[dict], dict]:
     """
     Returns (jobs, meta) where meta has per-source counts and totals.
@@ -115,7 +132,7 @@ def aggregate(max_results: int = 1000, days: int = 14, per_company_cap: int = 40
     # Sort newest-first BEFORE dedup so that, for a duplicate (company, title)
     # pair, _dedup keeps the most recent posting rather than whichever the
     # fetchers happened to return first.
-    sorted_jobs = sorted(filtered, key=lambda j: j["posted_at"], reverse=True)
+    sorted_jobs = sorted(filtered, key=_safe_posted_at_key, reverse=True)
 
     deduped = _dedup(sorted_jobs)
     logger.info("After dedup: %d jobs", len(deduped))
