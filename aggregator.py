@@ -116,12 +116,24 @@ def _safe_posted_at_key(j: dict):
     return dt
 
 
-def aggregate(max_results: int = 1000, days: int = 14, per_company_cap: int = 40) -> tuple[list[dict], dict]:
+def aggregate(max_results: int = 1000, days: int = 14, per_company_cap: int = 40,
+              max_workers: int | None = None) -> tuple[list[dict], dict]:
     """
     Returns (jobs, meta) where meta has per-source counts and totals.
     jobs is sorted by posted_at desc, capped at max_results.
+
+    NOTE: `max_results`/`per_company_cap` only trim the OUTPUT after fetching —
+    fetch_all_sources always queries every configured company regardless of
+    these values (`days` likewise only reaches the couple of fetchers that
+    accept it as an API param; most sources return everything and get
+    date-filtered afterward). `max_workers` is the only knob here that
+    actually reduces how much is in flight / held in memory at once — pass a
+    lower value on a memory-constrained host (see dashboard.py's Render check).
     """
-    raw_jobs, raw_counts = fetch_all_sources(days=days)
+    kwargs = {"days": days}
+    if max_workers is not None:
+        kwargs["max_workers"] = max_workers
+    raw_jobs, raw_counts = fetch_all_sources(**kwargs)
     logger.info("Raw fetched: %d jobs total (%s)", len(raw_jobs), raw_counts)
 
     filtered = apply_filters(raw_jobs, days=days)

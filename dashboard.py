@@ -1080,11 +1080,28 @@ def sidebar_nav():
         _score_memo.clear()
         st.sidebar.success(f"Cleared {n} cached scores.")
         st.rerun()
+    # Render's free tier logs "Setting WEB_CONCURRENCY=1 based on available CPUs"
+    # at boot — a single shared vCPU and 512MB RAM. The default fetch concurrency
+    # (16, sized for a real machine) was observed crashing that box mid-fetch:
+    # the service log showed repeated unscheduled restarts a few minutes apart
+    # whenever Fetch New Jobs was clicked, which wipes the (ephemeral) DB before
+    # upsert_jobs ever runs — looks like "nothing happens" from the UI. Cutting
+    # concurrency trades speed for staying under the memory ceiling; it does NOT
+    # reduce how many companies get queried (max_results/per_company_cap don't
+    # either — see aggregate()'s docstring), so this fetch just takes longer.
+    _on_render = bool(os.environ.get("RENDER"))
+    _fetch_workers = 4 if _on_render else None
+    _fetch_spinner_msg = (
+        "Fetching jobs — this host has limited CPU/memory, can take 3-6 minutes…"
+        if _on_render else
+        "Fetching jobs from all sources — usually 30-60 seconds..."
+    )
     if st.sidebar.button("🔄 Fetch New Jobs", use_container_width=True, help="Pull latest postings from all sources"):
-        with st.spinner("Fetching jobs from all sources — usually 30-60 seconds..."):
+        with st.spinner(_fetch_spinner_msg):
             try:
                 from aggregator import aggregate
-                jobs, meta = aggregate(max_results=1000, days=14, per_company_cap=40)
+                jobs, meta = aggregate(max_results=1000, days=14, per_company_cap=40,
+                                       max_workers=_fetch_workers)
                 upsert_jobs(jobs)
                 _invalidate_job_caches()
                 cached_company_stats.clear()
