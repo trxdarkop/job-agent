@@ -22,19 +22,36 @@ python main.py fetch --days 5 --limit 50   # pull jobs into jobs.db
 python main.py dashboard                   # http://localhost:8502
 ```
 
-## Deploy (Render — free tier)
+## Deploy (Streamlit Community Cloud — free tier)
 
-1. Go to https://render.com → sign in with GitHub (grant access to this repo).
-2. **New + → Blueprint** → select `job-agent` — Render reads `render.yaml`
-   and autofills everything (branch `main`, Streamlit start command).
-   Or use **New + → Web Service** and set:
-   - Build: `pip install -r requirements.txt`
-   - Start: `streamlit run dashboard.py --server.port $PORT --server.address 0.0.0.0 --server.headless true`
-3. Set the `APP_PASSWORD` env var — the URL is public; this gates the dashboard.
-4. Optional env vars: `ADZUNA_APP_ID`, `ADZUNA_APP_KEY`, `USAJOBS_API_KEY`,
-   `USAJOBS_USER_AGENT`.
+1. Go to https://share.streamlit.io → sign in with GitHub (grant access to this repo).
+2. **New app** → select `job-agent`, branch `main`, main file `dashboard.py`.
+3. In **Advanced settings → Secrets**, paste (TOML format, all optional):
+   ```toml
+   APP_PASSWORD = "..."
+   LOW_RESOURCE_MODE = "1"
+   ADZUNA_APP_ID = "..."
+   ADZUNA_APP_KEY = "..."
+   USAJOBS_API_KEY = "..."
+   USAJOBS_USER_AGENT = "..."
+   ```
+4. Deploy. Streamlit Cloud exposes secrets as real env vars, so no code
+   changes are needed — same names as `.env`.
 
-Also works on Streamlit Community Cloud (main file `dashboard.py`, secrets in
-App settings). Notes for any free host:
+**Always set `LOW_RESOURCE_MODE=1` on any free-tier host.** A full-size fetch
+(16 concurrent workers, 1000 jobs) was built for a real machine and crashed
+Render's free tier outright; `LOW_RESOURCE_MODE` cuts that to 4 workers / 250
+jobs. See CLAUDE.md's Deployment section for the full story if this still
+feels slow on a given host — at some point it's that host's CPU, not something
+left to fix in code.
+
+Notes for any free host:
 - Storage is ephemeral — click **Fetch New Jobs** after a restart/redeploy.
 - Free instances sleep when idle; first load after a while takes ~30-60s.
+
+### Alternative: Render
+
+Also supported via `render.yaml` (`branch: main`) — **New + → Blueprint** on
+render.com, same secrets as above via the Environment tab. This was the first
+host tried; its free tier (one shared vCPU, 512MB RAM) is the reason
+`LOW_RESOURCE_MODE` exists.

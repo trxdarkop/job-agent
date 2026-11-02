@@ -1102,12 +1102,15 @@ def sidebar_nav():
     # (16, sized for a real machine) was observed crashing that box mid-fetch:
     # the service log showed repeated unscheduled restarts a few minutes apart
     # whenever Fetch New Jobs was clicked, which wipes the (ephemeral) DB before
-    # upsert_jobs ever runs — looks like "nothing happens" from the UI. Cutting
-    # concurrency trades speed for staying under the memory ceiling; it does NOT
-    # reduce how many companies get queried (max_results/per_company_cap don't
-    # either — see aggregate()'s docstring), so this fetch just takes longer.
-    _on_render = bool(os.environ.get("RENDER"))
-    _fetch_workers = 4 if _on_render else None
+    # upsert_jobs ever runs — looks like "nothing happens" from the UI.
+    #
+    # This is NOT Render-specific — it's "free-tier shared-CPU host", which is
+    # just as true on Streamlit Community Cloud or anywhere else this gets
+    # deployed. Rather than guess at each platform's own env vars, set
+    # LOW_RESOURCE_MODE=1 as a secret/env var on whichever host needs it. RENDER
+    # is additionally auto-detected as a convenience since Render sets it itself.
+    _low_resource = bool(os.environ.get("LOW_RESOURCE_MODE")) or bool(os.environ.get("RENDER"))
+    _fetch_workers = 4 if _low_resource else None
     # Scoring is a SEPARATE cost from fetching — it's a plain CPU-bound loop
     # (match_resumes × every resume) over every row the fetch keeps, and it
     # ALSO runs on this box's single throttled vCPU. Measured 51s locally,
@@ -1117,12 +1120,12 @@ def sidebar_nav():
     # end up in the DB, which is what scoring, H1B lookups, and rendering all
     # iterate over afterward — so shrinking them here is what actually buys
     # back time on every render after the fetch, not just this one.
-    _fetch_max_results = 250 if _on_render else 1000
-    _fetch_company_cap = 15 if _on_render else 40
+    _fetch_max_results = 250 if _low_resource else 1000
+    _fetch_company_cap = 15 if _low_resource else 40
     _fetch_spinner_msg = (
         "Fetching jobs — this host has limited CPU/memory, can take 5-10 minutes. "
         "Don't close this tab or click again."
-        if _on_render else
+        if _low_resource else
         "Fetching jobs from all sources — usually 30-60 seconds..."
     )
     if st.sidebar.button("🔄 Fetch New Jobs", use_container_width=True, help="Pull latest postings from all sources"):

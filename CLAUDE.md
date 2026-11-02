@@ -139,12 +139,13 @@ There is intentionally **no auto-switch to the Applied tab** — the user stays 
 
 ## Deployment
 
-Hosted on Render (free tier) from `render.yaml`, deploying from the `main` branch of `trxdarkop/job-agent`. Key constraints:
-- Render's free tier is **one shared vCPU, 512MB RAM** (confirmed via its own boot log: "Setting WEB_CONCURRENCY=1 based on available CPUs"). The default fetch concurrency (16 workers) OOM-crashed it mid-fetch — dashboard.py detects `os.environ["RENDER"]` and drops to `max_workers=4` there, which takes ~5-10 minutes for a full fetch instead of ~1-2. See `aggregate()`'s docstring in `aggregator.py` before changing fetch concurrency again.
+Tried on Render (free tier) first via `render.yaml`; moved to Streamlit Community Cloud (2026-11-02) because Render's free tier — **one shared vCPU, 512MB RAM**, confirmed via its own boot log ("Setting WEB_CONCURRENCY=1 based on available CPUs") — couldn't keep up: the full-size fetch (16 workers) OOM-crashed it mid-fetch, and even after cutting that to 4 workers, resume-match scoring alone (a plain CPU-bound loop, unrelated to fetching) took 5+ minutes and made the ENTIRE app unresponsive meanwhile — these free hosts run a single worker process, so one session's CPU-bound script blocks every other page and session too, not just its own tab. Both repo and Render service are still there if this needs revisiting (render.yaml, `branch: main`).
+
+- **`LOW_RESOURCE_MODE=1`** (env var/secret) is the fix for any shared-CPU host: cuts fetch concurrency 16→4 workers and per-fetch job count 1000→250 (see the comment block above the "Fetch New Jobs" button in dashboard.py, and `aggregate()`'s docstring in aggregator.py for why `max_results`/`per_company_cap` don't help on their own — they only trim output, not fetch time). `RENDER` is auto-detected as a convenience; set `LOW_RESOURCE_MODE` explicitly on Streamlit Cloud or anywhere else. Leave unset locally.
 - Cloud storage is **ephemeral** — `jobs.db` resets on app reboot/redeploy. Fetch repopulates it; tracker statuses set in the cloud do not survive a reboot and do not sync with the local DB.
 - Resumes are committed to the (private) repo, so resume matching works in the cloud out of the box.
-- API keys go in host env vars / secrets (same names as `.env`); `APP_PASSWORD` gates the public URL — unset it entirely to disable the gate rather than leaving a blank/forgotten value.
-- Render only auto-redeploys on push to whatever branch its service Settings has configured (currently `main`, matching `render.yaml`). Changing `render.yaml`'s `branch` field alone does NOT retroactively repoint an already-created service — that also has to be changed in the Render dashboard's Settings tab.
+- API keys go in host env vars / secrets (same names as `.env`); Streamlit Community Cloud's secrets.toml values are also exposed as real env vars, so no code changes were needed to move hosts. `APP_PASSWORD` gates the public URL — unset it entirely to disable the gate rather than leaving a blank/forgotten value.
+- If this moves to yet another host and still feels slow even with `LOW_RESOURCE_MODE=1`, that's a sign the host's CPU is the ceiling, not something left to fix in code — see the fetch/scoring cost breakdown above before spending more time chasing it there.
 
 ## Known Issues
 
