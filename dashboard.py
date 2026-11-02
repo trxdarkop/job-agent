@@ -1092,7 +1092,8 @@ def sidebar_nav():
     _on_render = bool(os.environ.get("RENDER"))
     _fetch_workers = 4 if _on_render else None
     _fetch_spinner_msg = (
-        "Fetching jobs — this host has limited CPU/memory, can take 3-6 minutes…"
+        "Fetching jobs — this host has limited CPU/memory, can take 5-10 minutes. "
+        "Don't close this tab or click again."
         if _on_render else
         "Fetching jobs from all sources — usually 30-60 seconds..."
     )
