@@ -51,8 +51,21 @@ fetch_all_sources()      # parallel HTTP across ATS platforms (fetcher.py)
 - **`fetcher.py`** — HTTP fetchers for Greenhouse, Lever, Ashby, Workday, Workable, SmartRecruiters, Amazon, RemoteOK, Adzuna, We Work Remotely, The Muse, USAJobs, Arbeitnow, Jobicy, Remotive, and Himalayas. All normalize to `{id, source, company, title, location, posted_at, apply_url, description_snippet, experience_level, work_type, salary_min?, salary_max?, salary_currency?}`. Jobicy's API returns salary directly; for other sources `aggregator._enrich_salary` regexes `$XXk` / `$XXX,XXX` ranges out of titles + descriptions. Multi-request fetchers (Adzuna, The Muse, USAJobs, Himalayas) parallelize their inner request loops via `_pmap` and dedupe afterwards. **JobSpy is not scheduled in `fetch_all_sources`** — those sites block scraping AND their URLs are on `BLOCKED_DOMAINS` so results were discarded anyway; `fetch_jobspy()` remains callable manually. Full fetch takes ~40-60s.
 
 - **`sources.py`** — Hardcoded list of Greenhouse / Lever / Ashby company slugs. Edit here to add new ATS-board companies.
+  - Every slug was verified live on 2026-11-06. Before that, 427 of 583 boards were 404ing (companies that had moved ATS) and silently returning nothing.
+  - `python audit_boards.py` re-checks every board and probes the other ATSes for where dead ones moved. It is report-only.
+  - When a source's count drops for no clear reason, run it before assuming an API change.
+
+- **Fetcher data-quality notes:**
+  - Greenhouse `posted_at` comes from `first_published`, not `updated_at`. Greenhouse bumps `updated_at` on any edit, so months-old postings looked brand new and passed every recency filter.
+  - Greenhouse `company` comes from the API's `company_name`, not `slug.title()`.
+  - `_clean_text` unescapes before stripping tags, because Greenhouse content is entity-encoded HTML.
+  - Each fetcher builds its description fields via `**_desc(raw)`. That always sets `description_snippet` (300 chars), and also sets `description_full` (up to 8k chars) when `fetcher.KEEP_FULL_TEXT` is True. Only `build_feed.py` sets that flag, for full-text exclusions; it stays off for the dashboard so 512MB hosts don't hold ~100MB of descriptions.
+  - `upsert_jobs` doesn't store `description_full`, and scoring still uses only the snippet, so score calibration is unchanged.
 
 - **`aggregator.py`** — Pipeline orchestration. `per_company_cap` keeps variety; overflow appended after.
+  - `_dedup` keys on `_norm_company`, which turns "Twilio Inc." and "twilio" into the same key, plus the title.
+  - Within a duplicate group, a direct-ATS copy (greenhouse/lever/ashby/workday/workable/smartrecruiters/amazon) replaces an aggregator copy (adzuna, themuse, ...), so the kept link is the real apply form rather than a redirect.
+  - `build_feed.job_key` reuses `_norm_company` so the feed's seen-set matches the same way.
 
 - **`filter.py`** — Three-part filter: 10 role regexes (software engineer, full-stack, backend, frontend, AI/ML, Java/Python/Node/React/Spring), US location detection (state abbrevs, city keywords, plain "Remote"), recency check. ALL three must pass.
 

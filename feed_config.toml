@@ -1,6 +1,9 @@
 # Settings for build_feed.py — the static "new jobs" page Muse works through.
 # Edit and push; the next scheduled run picks it up.
 
+# Public URL of the published page — used for links in RSS and Slack/Discord alerts.
+feed_url = "https://trxdarkop.github.io/job-feed/"
+
 # Only consider postings from the last N days.
 days = 3
 

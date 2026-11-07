@@ -30,14 +30,22 @@ a plain Apply link, the resume to use, and whether it's a quick apply or needs
 an account. Nothing runs on a web server, so it loads instantly and never sleeps.
 
 - `index.html`: today's jobs, newest batch first. `latest.html`: just the
-  last run's batch. `jobs.json`: same data, machine-readable. `archive/`: past days.
+  last run's batch. `jobs.json`: same data, machine-readable. `feed.xml`: RSS,
+  so you can subscribe in any reader or phone app. `archive/`: past days.
+- Each job shows the match %, which resume to use, the skills it matched on,
+  and whether it's quick apply (Greenhouse / Lever / Ashby, including boards
+  embedded on company sites) or needs an account (Workday, iCIMS, ...).
+- **Alerts:** add a `SLACK_WEBHOOK_URL`, `DISCORD_WEBHOOK_URL`, or
+  `WEBHOOK_URL` secret and each new batch posts there with a link to the feed.
 - **Never repeats a job.** Published jobs go into `seen.json` (by id and by
   company + title).
 - **60 new jobs a day, filled early.** Once the day's cap is reached, the
   remaining runs that day stop in seconds without fetching.
 - **Filters** (edit `feed_config.toml`, push, and the next run picks it up):
   clearance / US-citizen-only and Manager/Director roles excluded, vendor
-  postings off, minimum match 0.5, at most 5 per company per day.
+  postings off, minimum match 0.5, at most 5 per company per day. The
+  clearance check reads the **full** job description, not just the preview,
+  because those requirements are usually buried further down.
 - **Fails loudly.** If a fetch comes back suspiciously thin (fewer than 5,000
   raw postings, or Greenhouse returns 0), the run goes red and the current page
   stays up, instead of publishing an empty list as if it were real.
@@ -57,6 +65,20 @@ One-time setup:
 3. In this repo: Settings → Secrets and variables → Actions → add
    `FEED_REPO_TOKEN`. `ADZUNA_APP_ID` / `ADZUNA_APP_KEY` are optional.
 4. Actions tab → "Job feed" → **Run workflow** to publish the first batch.
+
+## Keeping the company list healthy
+
+Companies switch hiring systems without notice. When they do, their old board
+404s and quietly returns nothing. In November 2026, 427 of 583 boards had gone
+dead this way, including DoorDash, Notion, Snowflake and Netflix. Re-check
+every few months:
+
+```bash
+python audit_boards.py
+```
+
+It lists dead boards and, for each one, searches Greenhouse / Lever / Ashby
+for where that company moved. It only reports; it never edits `sources.py`.
 
 ## Deploy (Streamlit Community Cloud — free tier)
 

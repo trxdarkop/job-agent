@@ -131,7 +131,7 @@ def _is_valid_url(url: str) -> bool:
     return not any(d in url for d in BLOCKED_DOMAINS)
 
 
-def _snippet(html_or_text: str, max_chars: int = 300) -> str:
+def _clean_text(html_or_text: str) -> str:
     if not html_or_text:
         return ""
     # Greenhouse's `content` arrives entity-encoded (`&lt;div class=&quot;…`), so
@@ -140,8 +140,26 @@ def _snippet(html_or_text: str, max_chars: int = 300) -> str:
     # Unescape before stripping tags, then again for entities that sat inside
     # the markup (`&amp;nbsp;` → `&nbsp;` → nbsp).
     text = re.sub(r"<[^>]+>", " ", html.unescape(html_or_text))
-    text = re.sub(r"\s+", " ", html.unescape(text)).strip()
+    return re.sub(r"\s+", " ", html.unescape(text)).strip()
+
+
+def _snippet(html_or_text: str, max_chars: int = 300) -> str:
+    text = _clean_text(html_or_text)
     return text[:max_chars] + ("…" if len(text) > max_chars else "")
+
+
+# build_feed.py turns this on so exclusions (clearance / citizenship) can see
+# the whole posting — those requirements usually sit far past the 300-char
+# snippet. Off by default: the dashboard runs on 512MB hosts and never needs it.
+KEEP_FULL_TEXT = False
+FULL_TEXT_MAX = 8000
+
+
+def _desc(raw: str) -> dict:
+    out = {"description_snippet": _snippet(raw)}
+    if KEEP_FULL_TEXT:
+        out["description_full"] = _clean_text(raw)[:FULL_TEXT_MAX]
+    return out
 
 
 def _infer_experience(title: str) -> str:
@@ -221,10 +239,13 @@ def fetch_greenhouse(slug: str) -> list[dict]:
         apply_url = job.get("absolute_url", "")
         if not _is_valid_url(apply_url):
             continue
-        # updated_at format: "2024-04-15T12:30:00.000Z"
-        updated_raw = job.get("updated_at", "")
+        # first_published, not updated_at: Greenhouse bumps updated_at on any
+        # edit, so a posting first published in June showed today's date and
+        # passed every recency filter as "new" — on the source that supplies
+        # over half of all jobs.
+        posted_raw = job.get("first_published") or job.get("updated_at") or ""
         try:
-            posted_at = datetime.fromisoformat(updated_raw.replace("Z", "+00:00"))
+            posted_at = datetime.fromisoformat(posted_raw.replace("Z", "+00:00"))
         except Exception:
             posted_at = datetime.now(timezone.utc)
 
@@ -239,12 +260,12 @@ def fetch_greenhouse(slug: str) -> list[dict]:
         results.append({
             "id": _make_id("greenhouse", slug, str(job.get("id", ""))),
             "source": "greenhouse",
-            "company": slug.replace("-", " ").title(),
+            "company": (job.get("company_name") or "").strip() or slug.replace("-", " ").title(),
             "title": title,
             "location": location,
             "posted_at": posted_at,
             "apply_url": apply_url,
-            "description_snippet": _snippet(job.get("content", "")),
+            **_desc(job.get("content", "")),
             "experience_level": _infer_experience(title),
             "work_type": _infer_work_type(location),
         })
@@ -289,7 +310,7 @@ def fetch_lever(slug: str) -> list[dict]:
             "location": location,
             "posted_at": posted_at,
             "apply_url": apply_url,
-            "description_snippet": _snippet(
+            **_desc(
                 (job.get("description", "") or "") + " " +
                 " ".join(l.get("content", "") for l in job.get("lists", []))
             ),
@@ -352,7 +373,7 @@ def fetch_ashby(slug: str) -> list[dict]:
             "location": location,
             "posted_at": posted_at,
             "apply_url": apply_url,
-            "description_snippet": _snippet(
+            **_desc(
                 job.get("descriptionPlain", "") or job.get("descriptionHtml", "") or ""
             ),
             "experience_level": _infer_experience(title),
@@ -398,7 +419,7 @@ def fetch_remoteok() -> list[dict]:
             "location": location,
             "posted_at": posted_at,
             "apply_url": apply_url,
-            "description_snippet": _snippet(job.get("description", "")),
+            **_desc(job.get("description", "")),
             "experience_level": _infer_experience(title),
             "work_type": "Remote",
         })
@@ -474,7 +495,7 @@ def fetch_adzuna(pages: int = 2, days: int = 14) -> list[dict]:
                 "location": location,
                 "posted_at": posted_at,
                 "apply_url": apply_url,
-                "description_snippet": _snippet(job.get("description", "")),
+                **_desc(job.get("description", "")),
                 "experience_level": _infer_experience(title),
                 "work_type": _infer_work_type(location),
             })
@@ -547,7 +568,7 @@ def fetch_weworkremotely() -> list[dict]:
                 "location": "Remote",
                 "posted_at": posted_at,
                 "apply_url": apply_url,
-                "description_snippet": _snippet(description),
+                **_desc(description),
                 "experience_level": _infer_experience(job_title),
                 "work_type": "Remote",
             })
@@ -611,7 +632,7 @@ def fetch_themuse() -> list[dict]:
                 "location": location or "Remote",
                 "posted_at": posted_at,
                 "apply_url": apply_url,
-                "description_snippet": _snippet(job.get("contents", "")),
+                **_desc(job.get("contents", "")),
                 "experience_level": _infer_experience(title),
                 "work_type": _infer_work_type(location, is_remote_flag=is_remote),
             })
@@ -698,7 +719,7 @@ def fetch_usajobs() -> list[dict]:
                 "location": location,
                 "posted_at": posted_at,
                 "apply_url": apply_url,
-                "description_snippet": _snippet(descriptor.get("PositionSummary", "")),
+                **_desc(descriptor.get("PositionSummary", "")),
                 "experience_level": _infer_experience(title),
                 "work_type": _infer_work_type(location),
             })
@@ -779,7 +800,7 @@ def fetch_amazon() -> list[dict]:
                     "location": location,
                     "posted_at": posted_at,
                     "apply_url": apply_url,
-                    "description_snippet": _snippet(job.get("description_short", "") or job.get("description", "")),
+                    **_desc(job.get("description_short", "") or job.get("description", "")),
                     "experience_level": _infer_experience(title),
                     "work_type": _infer_work_type(location),
                 })
@@ -953,7 +974,7 @@ def fetch_workable(slug: str) -> list[dict]:
                 or job.get("updated_at")
             ),
             "apply_url": apply_url,
-            "description_snippet": _snippet(
+            **_desc(
                 job.get("description")
                 or job.get("full_description")
                 or job.get("requirements", "")
@@ -1034,7 +1055,7 @@ def fetch_smartrecruiters(company: dict) -> list[dict]:
                     job.get("releasedDate") or job.get("createdOn") or job.get("updatedOn")
                 ),
                 "apply_url": apply_url,
-                "description_snippet": _snippet(description_obj.get("text", "")),
+                **_desc(description_obj.get("text", "")),
                 "experience_level": _infer_experience(title),
                 "work_type": _infer_work_type(location),
             })
@@ -1083,7 +1104,7 @@ def fetch_remotive() -> list[dict]:
                 "location": location,
                 "posted_at": _parse_datetime(job.get("publication_date")),
                 "apply_url": apply_url,
-                "description_snippet": _snippet(job.get("description", "")),
+                **_desc(job.get("description", "")),
                 "experience_level": _infer_experience(title),
                 "work_type": "Remote",
             })
@@ -1167,7 +1188,7 @@ def fetch_himalayas(days: int = 14) -> list[dict]:
                         or job.get("date")
                     ),
                     "apply_url": apply_url,
-                    "description_snippet": _snippet(
+                    **_desc(
                         job.get("description")
                         or job.get("descriptionHtml")
                         or job.get("content", "")
@@ -1244,7 +1265,7 @@ def fetch_jobspy(site: str) -> list[dict]:
                 "location": location,
                 "posted_at": posted_at,
                 "apply_url": apply_url,
-                "description_snippet": _snippet(description),
+                **_desc(description),
                 "experience_level": _infer_experience(title),
                 "work_type": _infer_work_type(location),
             })
@@ -1299,7 +1320,7 @@ def fetch_arbeitnow() -> list[dict]:
                 "location": location or ("Remote" if is_remote else ""),
                 "posted_at": posted_at,
                 "apply_url": apply_url,
-                "description_snippet": _snippet(job.get("description", "")),
+                **_desc(job.get("description", "")),
                 "experience_level": _infer_experience(title),
                 "work_type": _infer_work_type(location, is_remote_flag=is_remote),
             })
@@ -1343,7 +1364,7 @@ def fetch_jobicy() -> list[dict]:
                 "location": geo or "Remote",
                 "posted_at": posted_at,
                 "apply_url": apply_url,
-                "description_snippet": _snippet(job.get("jobExcerpt") or job.get("jobDescription", "")),
+                **_desc(job.get("jobExcerpt") or job.get("jobDescription", "")),
                 "experience_level": _infer_experience(title),
                 "work_type": "Remote",  # Jobicy is remote-only
                 # Jobicy returns salary as integer min/max — pass through for salary pipeline

@@ -70,16 +70,20 @@ def _generic_payload(jobs: list[dict]) -> dict:
     }
 
 
-def _slack_payload(jobs: list[dict]) -> dict:
+def _slack_payload(jobs: list[dict], link: str | None = None) -> dict:
     header = f"🆕 *{len(jobs)} new job{'s' if len(jobs) != 1 else ''}*"
+    if link:
+        header += f" — <{link}|open the feed>"
     lines = [f"• <{j.get('apply_url', '#')}|{_summarize(j)}>" for j in jobs[:MAX_JOBS_IN_BLAST]]
     if len(jobs) > MAX_JOBS_IN_BLAST:
         lines.append(f"…and {len(jobs) - MAX_JOBS_IN_BLAST} more")
     return {"text": header + "\n" + "\n".join(lines)}
 
 
-def _discord_payload(jobs: list[dict]) -> dict:
+def _discord_payload(jobs: list[dict], link: str | None = None) -> dict:
     header = f"🆕 **{len(jobs)} new job{'s' if len(jobs) != 1 else ''}**"
+    if link:
+        header += f" — [open the feed]({link})"
     lines = [f"• [{_summarize(j)}]({j.get('apply_url', '#')})" for j in jobs[:MAX_JOBS_IN_BLAST]]
     if len(jobs) > MAX_JOBS_IN_BLAST:
         lines.append(f"…and {len(jobs) - MAX_JOBS_IN_BLAST} more")
@@ -95,23 +99,31 @@ def _post(url: str, payload: dict, label: str) -> None:
         logger.debug("Webhook %s failed: %s", label, e)
 
 
-def _deliver(jobs: list[dict]) -> None:
+def _deliver(jobs: list[dict], link: str | None = None) -> None:
     if WEBHOOK_URL:
-        _post(WEBHOOK_URL, _generic_payload(jobs), "generic")
+        payload = _generic_payload(jobs)
+        if link:
+            payload["feed_url"] = link
+        _post(WEBHOOK_URL, payload, "generic")
     if SLACK_WEBHOOK_URL:
-        _post(SLACK_WEBHOOK_URL, _slack_payload(jobs), "slack")
+        _post(SLACK_WEBHOOK_URL, _slack_payload(jobs, link), "slack")
     if DISCORD_WEBHOOK_URL:
-        _post(DISCORD_WEBHOOK_URL, _discord_payload(jobs), "discord")
+        _post(DISCORD_WEBHOOK_URL, _discord_payload(jobs, link), "discord")
 
 
-def notify_new_jobs(jobs: list[dict]) -> None:
-    """Non-blocking dispatch. Caller does not wait."""
+def notify_new_jobs(jobs: list[dict], wait: bool = False, link: str | None = None) -> None:
+    """
+    Dispatch on a daemon thread. Pass wait=True from short-lived processes (the
+    CI feed build) — a daemon thread is killed the moment the process exits.
+    """
     if not jobs:
         return
     if not (WEBHOOK_URL or SLACK_WEBHOOK_URL or DISCORD_WEBHOOK_URL):
         return  # no destinations configured — skip silently
-    t = threading.Thread(target=_deliver, args=(list(jobs),), daemon=True)
+    t = threading.Thread(target=_deliver, args=(list(jobs), link), daemon=True)
     t.start()
+    if wait:
+        t.join(timeout=HTTP_TIMEOUT * 3 + 5)
 
 
 def configured_targets() -> list[str]:

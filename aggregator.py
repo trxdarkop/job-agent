@@ -79,9 +79,28 @@ def _enrich_salary(jobs: list[dict]) -> None:
             job.setdefault("salary_currency", "USD")
 
 
+# Sources that link straight to the employer's own application form. When the
+# same posting also arrives via an aggregator (Adzuna, The Muse, ...), keep the
+# direct copy — its link is the real apply form, not a redirect page.
+_DIRECT_SOURCES = {"greenhouse", "lever", "ashby", "workday", "workable", "smartrecruiters", "amazon"}
+
+_CO_SUFFIX_RE = re.compile(
+    r"[,.]?\s+(inc|llc|l\.l\.c|ltd|limited|corp|corporation|co|company|holdings|technologies|labs|hq)\.?$")
+
+
+def _norm_company(name: str) -> str:
+    """'Twilio Inc.' / 'twilio' / 'Twilio, Inc' → 'twilio', so cross-source copies collide."""
+    n = re.sub(r"\s+", " ", (name or "").lower()).strip()
+    prev = None
+    while prev != n:
+        prev, n = n, _CO_SUFFIX_RE.sub("", n).strip()
+    return re.sub(r"[^a-z0-9]+", "", n) or (name or "").lower()
+
+
 def _dedup(jobs: list[dict]) -> list[dict]:
-    seen: set[tuple] = set()
-    out = []
+    """First-seen order is kept; within a duplicate group a direct-ATS copy replaces an aggregator one."""
+    chosen: dict[tuple, dict] = {}
+    order: list[tuple] = []
     for job in jobs:
         if int(job.get("is_vendor") or 0) == 1:
             key = (
@@ -93,11 +112,14 @@ def _dedup(jobs: list[dict]) -> list[dict]:
                 job.get("apply_url", ""),
             )
         else:
-            key = (job["company"].lower(), job["title"].lower())
-        if key not in seen:
-            seen.add(key)
-            out.append(job)
-    return out
+            key = (_norm_company(job["company"]), re.sub(r"\s+", " ", job["title"].lower()).strip())
+        if key not in chosen:
+            chosen[key] = job
+            order.append(key)
+        elif (job.get("source") in _DIRECT_SOURCES
+              and chosen[key].get("source") not in _DIRECT_SOURCES):
+            chosen[key] = job
+    return [chosen[k] for k in order]
 
 
 def _safe_posted_at_key(j: dict):

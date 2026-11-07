@@ -199,6 +199,72 @@ def test_outputs_roundtrip_and_check_budget():
         check("full run exits 0 without fetching when cap reached", rc, 0)
 
 
+def test_new_features():
+    print("\n── dedup / dates / rss / skills / alerts ──")
+    from aggregator import _dedup, _norm_company
+    check("company suffixes normalized", (_norm_company("Twilio Inc."), _norm_company("twilio"),
+                                          _norm_company("Twilio, Inc")), ("twilio",) * 3)
+    agg = job(1, company="Twilio Inc.", source="adzuna", url="https://www.adzuna.com/land/ad/1")
+    direct = job(2, company="Twilio", source="greenhouse")
+    kept = _dedup([agg, direct])
+    check("duplicate collapses to one", len(kept), 1)
+    check("direct ATS copy beats aggregator copy", kept[0]["source"], "greenhouse")
+
+    check("embedded greenhouse (gh_jid) is quick apply",
+          bf.apply_ease("https://stripe.com/jobs/listing/x?gh_jid=123"), "easy")
+    check("embedded ashby (ashby_jid) is quick apply",
+          bf.apply_ease("https://acme.com/careers?ashby_jid=abc"), "easy")
+
+    deep = job(1, snippet="Great role.", description_full="Great role. " + "x " * 500 +
+               "Applicants must be a U.S. citizen due to contract requirements.")
+    check("exclusion sees full description, not just snippet", bf.exclusion_reason(deep, CFG),
+          "clearance/citizenship")
+
+    p = {"job": job(1), "url": job(1)["apply_url"], "ease": "easy", "resume": "r.pdf", "score": 0.7,
+         "skills": ["python", "<b>aws</b>", "react"]}
+    rec = bf.to_record(p, {}, NOW.isoformat())
+    page = bf.render_page(heading="t", sub="s", jobs=[rec], now=NOW, updated_label="u", nav="", empty_msg="e")
+    check("matched skills shown, escaped", "python, &lt;b&gt;aws&lt;/b&gt;, react" in page, True)
+
+    evil = dict(rec, title="<script>x</script>", apply_url="https://jobs.lever.co/a/1")
+    bad = dict(rec, id="bad", apply_url="javascript:alert(1)")
+    rss = bf.render_rss([evil, bad], "https://example.com/", NOW)
+    check("rss escapes titles", "<script>" in rss, False)
+    check("rss drops unsafe links", rss.count("<item>"), 1)
+
+    import fetcher
+
+    class FakeResp:
+        status_code = 200
+        def raise_for_status(self): pass
+        def json(self):
+            return {"jobs": [{"id": 1, "title": "Software Engineer", "absolute_url": "https://job-boards.greenhouse.io/x/1",
+                              "updated_at": "2026-11-06T04:00:00-05:00", "first_published": "2026-06-30T10:00:00-04:00",
+                              "company_name": "DoorDash", "location": {"name": "Remote - US"},
+                              "content": "&lt;p&gt;Build things&lt;/p&gt;"}]}
+    orig_get = fetcher.SESSION.get
+    fetcher.SESSION.get = lambda *a, **k: FakeResp()
+    try:
+        gj = fetcher.fetch_greenhouse("doordash")[0]
+    finally:
+        fetcher.SESSION.get = orig_get
+    check("greenhouse uses first_published, not updated_at", gj["posted_at"].date().isoformat(), "2026-06-30")
+    check("greenhouse uses real company_name", gj["company"], "DoorDash")
+    check("full text off by default (dashboard memory)", "description_full" in gj, False)
+
+    import webhooks
+    sent = []
+    orig_post, orig_slack = webhooks._post, webhooks.SLACK_WEBHOOK_URL
+    webhooks._post = lambda url, payload, label: sent.append((label, payload))
+    webhooks.SLACK_WEBHOOK_URL = "https://hooks.slack.test/x"
+    try:
+        webhooks.notify_new_jobs([rec], wait=True, link="https://example.com/feed/")
+    finally:
+        webhooks._post, webhooks.SLACK_WEBHOOK_URL = orig_post, orig_slack
+    check("alert delivered before returning (wait=True)", len(sent), 1)
+    check("alert links to the feed", "https://example.com/feed/" in sent[0][1]["text"] if sent else False, True)
+
+
 def main():
     print("=" * 62)
     print("Feed builder suite")
@@ -211,7 +277,8 @@ def main():
     test_health_gate()
     test_labels_no_filename_leak()
     test_outputs_roundtrip_and_check_budget()
-    failed = [n for ok, n in RESULTS if not ok]
+    test_new_features()
+    failed =[n for ok, n in RESULTS if not ok]
     print("\n" + "=" * 62)
     print(f"{len(RESULTS) - len(failed)}/{len(RESULTS)} passed")
     for n in failed:

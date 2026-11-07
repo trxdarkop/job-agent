@@ -86,8 +86,11 @@ def prune_seen(seen: dict, today: str, keep_days: int = SEEN_RETENTION_DAYS) -> 
 
 
 def job_key(job: dict) -> str:
-    norm = lambda s: re.sub(r"\s+", " ", (s or "").strip().lower())
-    return f"{norm(job.get('company'))}|{norm(job.get('title'))}"
+    # Same company normalization the fetch-time dedup uses ("Twilio Inc." ==
+    # "twilio"), so a posting re-listed under a slightly different name stays seen.
+    from aggregator import _norm_company
+    title = re.sub(r"\s+", " ", (job.get("title") or "").strip().lower())
+    return f"{_norm_company(job.get('company') or '')}|{title}"
 
 
 def remaining_budget(published_today: int, cap: int) -> int:
@@ -98,7 +101,8 @@ def remaining_budget(published_today: int, cap: int) -> int:
 
 def exclusion_reason(job: dict, cfg: dict) -> str | None:
     title = job.get("title") or ""
-    text = f"{title} {job.get('description_snippet') or ''}"
+    body = job.get("description_full") or job.get("description_snippet") or ""
+    text = f"{title} {body}"
     if any(rx.search(text) for rx in cfg["_clearance_re"]):
         return "clearance/citizenship"
     if any(rx.search(title) for rx in cfg["_manager_re"]):
@@ -121,8 +125,13 @@ def safe_url(url: str | None) -> str | None:
 
 
 def apply_ease(url: str) -> str:
-    host = (urlparse(url).hostname or "").lower()
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
     if any(host == h or host.endswith("." + h) for h in EASY_HOSTS):
+        return "easy"
+    # Greenhouse / Ashby boards embedded on a company's own careers page
+    # (stripe.com/jobs/...?gh_jid=123) are the same guest-apply form.
+    if re.search(r"(^|&)(gh_jid|ashby_jid)=", parsed.query or ""):
         return "easy"
     if any(host == h or host.endswith("." + h) for h in ACCOUNT_HOSTS):
         return "account"
@@ -197,13 +206,15 @@ def select_jobs(candidates: list[dict], seen: dict, today_jobs: list[dict], cfg:
         if not url:
             stats["bad_url"] += 1
             continue
-        resume, score = score_fn(job)
+        res = score_fn(job)
+        resume, score = res[0], res[1]
         if score < cfg["min_match"]:
             stats["below_min_match"] += 1
             continue
         seen_now.add(key)
         pool.append({"job": job, "url": url, "ease": apply_ease(url),
-                     "resume": resume, "score": score})
+                     "resume": resume, "score": score,
+                     "skills": list(res[2]) if len(res) > 2 else []})
 
     pool.sort(key=lambda p: (EASE_RANK[p["ease"]], -p["score"], -_posted_ts(p["job"])))
 
@@ -245,6 +256,7 @@ def to_record(p: dict, labels: dict, added_at: str) -> dict:
         "apply_ease": p["ease"],
         "match": round(float(p["score"]), 3),
         "use_resume": resume_label(p["resume"], labels),
+        "matched_skills": p.get("skills", [])[:6],
         "snippet": job.get("description_snippet") or "",
         "added_at": added_at,
     }
@@ -292,6 +304,9 @@ def _job_html(i: int, r: dict, now: datetime) -> str | None:
     snippet = r.get("snippet") or ""
     details = (f'<details><summary>Description</summary><p>{e(snippet)}</p></details>'
                if snippet else "")
+    skills = r.get("matched_skills") or []
+    skills_html = (f'<div class="skills">Matches your resume on: {e(", ".join(skills))}</div>'
+                   if skills else "")
     return f"""<li class="job" data-ease="{e(ease)}" data-match="{r['match']:.3f}" data-remote="{remote}" data-search="{search}">
   <div class="job-main">
     <span class="num">{i}</span>
@@ -304,6 +319,7 @@ def _job_html(i: int, r: dict, now: datetime) -> str | None:
         <span class="tag resume">Use resume: <b>{e(r['use_resume'])}</b></span>
         <span class="tag ease ease-{e(ease)}">{e(EASE_LABEL.get(ease, ease))}</span>
       </div>
+      {skills_html}
       {details}
     </div>
     <a class="apply" href="{e(url, quote=True)}" target="_blank" rel="noopener noreferrer">Apply</a>
@@ -333,7 +349,7 @@ ol{list-style:none;margin:0;padding:0}
 .meta{color:var(--muted);font-size:.9rem}.tags{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
 .tag{font-size:.8rem;border:1px solid var(--line);border-radius:999px;padding:1px 9px}
 .ease-easy{color:var(--easy);border-color:currentColor}.ease-account{color:var(--acct);border-color:currentColor}
-.ease-unknown{color:var(--unk)}details{margin-top:6px;font-size:.9rem;color:var(--muted)}
+.ease-unknown{color:var(--unk)}.skills{font-size:.85rem;color:var(--muted);margin-top:4px}details{margin-top:6px;font-size:.9rem;color:var(--muted)}
 .apply{background:var(--accent);color:var(--accent-fg);text-decoration:none;font-weight:600;
 padding:8px 18px;border-radius:8px;white-space:nowrap;align-self:center}
 .apply:focus-visible,.filters :focus-visible{outline:3px solid var(--accent);outline-offset:2px}
@@ -409,11 +425,36 @@ def render_archive_index(dates: list[str]) -> str:
 </main></body></html>"""
 
 
+def render_rss(jobs: list[dict], feed_url: str, now: datetime) -> str:
+    from email.utils import format_datetime
+    e = html.escape
+    items = []
+    for r in sorted(jobs, key=lambda r: r.get("added_at", ""), reverse=True):
+        url = safe_url(r.get("apply_url"))
+        if not url:
+            continue
+        try:
+            pub = format_datetime(datetime.fromisoformat(r["added_at"]))
+        except Exception:
+            pub = format_datetime(now)
+        desc = " · ".join(b for b in (r.get("location"), f"Use resume: {r.get('use_resume', '')}",
+                                      EASE_LABEL.get(r.get("apply_ease"), "")) if b)
+        items.append(
+            f"<item><title>{e(r['title'])} — {e(r['company'])} ({round(r['match'] * 100)}%)</title>"
+            f"<link>{e(url)}</link><guid isPermaLink=\"false\">{e(str(r.get('id')))}</guid>"
+            f"<pubDate>{pub}</pubDate><description>{e(desc)}</description></item>")
+    return ('<?xml version="1.0" encoding="UTF-8"?>\n<rss version="2.0"><channel>'
+            f"<title>New jobs</title><link>{e(feed_url or '')}</link>"
+            f"<description>New job matches, refreshed every 2 hours</description>"
+            f"<lastBuildDate>{format_datetime(now)}</lastBuildDate>{''.join(items)}</channel></rss>\n")
+
+
 def write_outputs(out: Path, *, today: str, today_jobs: list[dict], batch: list[dict],
                   now: datetime, cfg: dict, seen: dict | None) -> None:
     updated = _batch_label(now.isoformat())
     n = len(today_jobs)
-    base_nav = '<a href="latest.html">Latest batch</a> · <a href="archive/index.html">Archive</a> · <a href="jobs.json">jobs.json</a>'
+    base_nav = ('<a href="latest.html">Latest batch</a> · <a href="archive/index.html">Archive</a> · '
+                '<a href="feed.xml">RSS</a> · <a href="jobs.json">jobs.json</a>')
     index = render_page(
         heading=f"New jobs — {today}",
         sub=f"{n} of {cfg['daily_cap']} for today · sorted quick-apply first, then best match",
@@ -428,12 +469,14 @@ def write_outputs(out: Path, *, today: str, today_jobs: list[dict], batch: list[
     out.mkdir(parents=True, exist_ok=True)
     (out / "index.html").write_text(index, encoding="utf-8")
     (out / "latest.html").write_text(latest, encoding="utf-8")
+    (out / "feed.xml").write_text(render_rss(today_jobs, cfg.get("feed_url", ""), now), encoding="utf-8")
     (out / ".nojekyll").write_text("", encoding="utf-8")
     arch = out / "archive"
     arch.mkdir(exist_ok=True)
     (arch / f"{today}.html").write_text(index.replace('href="latest.html"', 'href="../latest.html"')
                                         .replace('href="archive/index.html"', 'href="index.html"')
-                                        .replace('href="jobs.json"', 'href="../jobs.json"'),
+                                        .replace('href="jobs.json"', 'href="../jobs.json"')
+                                        .replace('href="feed.xml"', 'href="../feed.xml"'),
                                         encoding="utf-8")
     dates = [p.stem for p in arch.glob("????-??-??.html")]
     (arch / "index.html").write_text(render_archive_index(dates), encoding="utf-8")
@@ -480,8 +523,10 @@ def main(argv=None) -> int:
         return 0
 
     sys.path.insert(0, str(ROOT))
+    import fetcher
+    fetcher.KEEP_FULL_TEXT = True
     from aggregator import aggregate
-    from resume_matcher import load_resumes, match_resumes
+    from resume_matcher import _extract_skills, _resume_features, load_resumes, match_resumes
 
     jobs, meta = aggregate(max_results=5000, days=cfg["days"])
     print(f"Fetched raw={meta['raw_total']} filtered={meta['filtered']} deduped={meta['deduped']}")
@@ -502,7 +547,17 @@ def main(argv=None) -> int:
 
     def score_fn(job):
         m = match_resumes(job, resumes)
-        return (m[0][0], m[0][1]) if m else ("", 0.0)
+        if not m:
+            return ("", 0.0, [])
+        name, score, details = m[0]
+        # Display only: the score stays snippet-based (calibrated that way), but
+        # a 300-char snippet rarely names more than one skill, so the "matches
+        # your resume on" line reads the full description instead.
+        full = job.get("description_full")
+        if not full:
+            return (name, score, details.get("matched_skills", []))
+        job_skills = _extract_skills(f"{job.get('title') or ''} {full}")
+        return (name, score, sorted(job_skills & _resume_features(name, resumes[name])["skills"]))
 
     seen = load_seen(out)
     prune_seen(seen, today)
@@ -518,6 +573,11 @@ def main(argv=None) -> int:
     print(f"Published {len(batch)} new jobs this run; {len(all_today)}/{cfg['daily_cap']} today.")
     write_outputs(out, today=today, today_jobs=all_today, batch=batch, now=now, cfg=cfg,
                   seen=None if args.dry_run else seen)
+    if batch and not args.dry_run:
+        from webhooks import configured_targets, notify_new_jobs
+        if configured_targets():
+            notify_new_jobs(batch, wait=True, link=cfg.get("feed_url") or None)
+            print(f"Notified: {', '.join(configured_targets())}")
     return 0
 
 
