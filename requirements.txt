@@ -6,6 +6,9 @@ python-dotenv>=1.0.0
 pypdf>=4.0.0
 python-docx>=1.1.0
 reportlab>=4.0.0
+# IANA timezone data for zoneinfo — Windows has no system tz database, and
+# build_feed.py's "day" boundary is US Eastern.
+tzdata>=2024.1
 
 # Optional: enables embedding-based semantic resume matching (~80MB model).
 # pip install sentence-transformers

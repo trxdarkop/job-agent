@@ -1,0 +1,525 @@
+"""Build the static "new jobs" page (index.html + jobs.json) that Muse works through."""
+
+# Top-level imports are stdlib only: `--check-budget` runs in CI before
+# `pip install`, so a run that has nothing to do costs seconds, not minutes.
+import argparse
+import html
+import json
+import os
+import re
+import sys
+import tomllib
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import urlparse
+
+try:
+    from zoneinfo import ZoneInfo
+    _ET = ZoneInfo("America/New_York")
+except Exception:
+    _ET = timezone(timedelta(hours=-5))
+
+ROOT = Path(__file__).resolve().parent
+DEFAULT_CONFIG = ROOT / "feed_config.toml"
+SEEN_RETENTION_DAYS = 60
+
+DEFAULTS = {
+    "days": 3,
+    "daily_cap": 60,
+    "min_match": 0.5,
+    "per_company_max": 5,
+    "include_vendors": False,
+    "min_raw_total": 5000,
+    "required_sources": ["greenhouse"],
+    "exclude_clearance": [],
+    "exclude_manager_titles": [],
+    "resume_labels": {},
+}
+
+EASY_HOSTS = ("greenhouse.io", "lever.co", "ashbyhq.com", "workable.com", "smartrecruiters.com")
+ACCOUNT_HOSTS = ("myworkdayjobs.com", "amazon.jobs", "icims.com", "taleo.net",
+                 "successfactors.com", "oraclecloud.com", "brassring.com")
+EASE_RANK = {"easy": 0, "unknown": 1, "account": 2}
+EASE_LABEL = {"easy": "Quick apply", "unknown": "External site", "account": "Account required"}
+
+
+def now_et() -> datetime:
+    return datetime.now(_ET)
+
+
+def load_config(path: Path) -> dict:
+    cfg = dict(DEFAULTS)
+    if path and Path(path).exists():
+        with open(path, "rb") as f:
+            cfg.update(tomllib.load(f))
+    cfg["_clearance_re"] = [re.compile(p, re.I) for p in cfg["exclude_clearance"]]
+    cfg["_manager_re"] = [re.compile(p, re.I) for p in cfg["exclude_manager_titles"]]
+    return cfg
+
+
+# ── state ────────────────────────────────────────────────────────────────────
+
+def load_today(out: Path, today: str) -> list[dict]:
+    p = out / "jobs.json"
+    if not p.exists():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    return data.get("jobs", []) if data.get("date") == today else []
+
+
+def load_seen(out: Path) -> dict:
+    p = out / "seen.json"
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return {"ids": dict(data.get("ids", {})), "keys": dict(data.get("keys", {}))}
+    except Exception:
+        return {"ids": {}, "keys": {}}
+
+
+def prune_seen(seen: dict, today: str, keep_days: int = SEEN_RETENTION_DAYS) -> None:
+    cutoff = (datetime.fromisoformat(today) - timedelta(days=keep_days)).date().isoformat()
+    for bucket in ("ids", "keys"):
+        seen[bucket] = {k: d for k, d in seen[bucket].items() if d >= cutoff}
+
+
+def job_key(job: dict) -> str:
+    norm = lambda s: re.sub(r"\s+", " ", (s or "").strip().lower())
+    return f"{norm(job.get('company'))}|{norm(job.get('title'))}"
+
+
+def remaining_budget(published_today: int, cap: int) -> int:
+    return max(0, cap - published_today)
+
+
+# ── filters ──────────────────────────────────────────────────────────────────
+
+def exclusion_reason(job: dict, cfg: dict) -> str | None:
+    title = job.get("title") or ""
+    text = f"{title} {job.get('description_snippet') or ''}"
+    if any(rx.search(text) for rx in cfg["_clearance_re"]):
+        return "clearance/citizenship"
+    if any(rx.search(title) for rx in cfg["_manager_re"]):
+        return "manager/director"
+    if not cfg["include_vendors"] and int(job.get("is_vendor") or 0) == 1:
+        return "vendor"
+    return None
+
+
+def safe_url(url: str | None) -> str | None:
+    if not url:
+        return None
+    try:
+        p = urlparse(url.strip())
+    except ValueError:
+        return None
+    if p.scheme not in ("http", "https") or not p.netloc:
+        return None
+    return url.strip()
+
+
+def apply_ease(url: str) -> str:
+    host = (urlparse(url).hostname or "").lower()
+    if any(host == h or host.endswith("." + h) for h in EASY_HOSTS):
+        return "easy"
+    if any(host == h or host.endswith("." + h) for h in ACCOUNT_HOSTS):
+        return "account"
+    return "unknown"
+
+
+def resume_label(filename: str, overrides: dict) -> str:
+    if filename in overrides:
+        return overrides[filename]
+    tokens = set(re.split(r"[^a-z]+", filename.lower()))
+    if tokens & {"ai", "python", "ml"}:
+        return "AI / Python"
+    if "backend" in tokens:
+        return "Backend"
+    if "frontend" in tokens:
+        return "Frontend"
+    if "senior" in tokens:
+        return "Senior Full Stack"
+    if {"full", "stack"} <= tokens or "fullstack" in tokens:
+        return "Full Stack"
+    return "General"
+
+
+def health_check(meta: dict, cfg: dict) -> tuple[bool, list[str], list[str]]:
+    problems, warnings = [], []
+    raw_total = meta.get("raw_total", 0)
+    counts = meta.get("raw_counts", {}) or {}
+    if raw_total < cfg["min_raw_total"]:
+        problems.append(f"Fetch returned only {raw_total} raw jobs (expected >= {cfg['min_raw_total']}).")
+    for src in cfg["required_sources"]:
+        if counts.get(src, 0) == 0:
+            problems.append(f"Required source '{src}' returned 0 jobs.")
+    for src, n in counts.items():
+        if n == 0 and src not in cfg["required_sources"]:
+            warnings.append(f"Source '{src}' returned 0 jobs.")
+    return not problems, problems, warnings
+
+
+# ── selection ────────────────────────────────────────────────────────────────
+
+def _posted_ts(job: dict) -> float:
+    v = job.get("posted_at")
+    if isinstance(v, datetime):
+        dt = v
+    else:
+        try:
+            dt = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+        except Exception:
+            return 0.0
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def select_jobs(candidates: list[dict], seen: dict, today_jobs: list[dict], cfg: dict,
+                budget: int, score_fn) -> tuple[list[dict], dict]:
+    """Returns (picked, stats). Each picked item is {job, url, ease, resume, score}."""
+    stats = {"candidates": len(candidates), "excluded": {}, "already_seen": 0,
+             "bad_url": 0, "below_min_match": 0, "company_cap": 0, "over_budget": 0}
+    pool = []
+    seen_now: set[str] = set()
+    for job in candidates:
+        reason = exclusion_reason(job, cfg)
+        if reason:
+            stats["excluded"][reason] = stats["excluded"].get(reason, 0) + 1
+            continue
+        key = job_key(job)
+        if job.get("id") in seen["ids"] or key in seen["keys"] or key in seen_now:
+            stats["already_seen"] += 1
+            continue
+        url = safe_url(job.get("apply_url"))
+        if not url:
+            stats["bad_url"] += 1
+            continue
+        resume, score = score_fn(job)
+        if score < cfg["min_match"]:
+            stats["below_min_match"] += 1
+            continue
+        seen_now.add(key)
+        pool.append({"job": job, "url": url, "ease": apply_ease(url),
+                     "resume": resume, "score": score})
+
+    pool.sort(key=lambda p: (EASE_RANK[p["ease"]], -p["score"], -_posted_ts(p["job"])))
+
+    per_company: dict[str, int] = {}
+    for r in today_jobs:
+        c = (r.get("company") or "").lower()
+        per_company[c] = per_company.get(c, 0) + 1
+
+    picked = []
+    for p in pool:
+        c = (p["job"].get("company") or "").lower()
+        if per_company.get(c, 0) >= cfg["per_company_max"]:
+            stats["company_cap"] += 1
+            continue
+        if len(picked) >= budget:
+            stats["over_budget"] += 1
+            continue
+        per_company[c] = per_company.get(c, 0) + 1
+        picked.append(p)
+    stats["picked"] = len(picked)
+    return picked, stats
+
+
+def to_record(p: dict, labels: dict, added_at: str) -> dict:
+    job = p["job"]
+    posted = job.get("posted_at")
+    return {
+        "id": job.get("id"),
+        "title": job.get("title") or "",
+        "company": job.get("company") or "",
+        "location": job.get("location") or "",
+        "work_type": job.get("work_type") or "",
+        "experience_level": job.get("experience_level") or "",
+        "posted_at": posted.isoformat() if isinstance(posted, datetime) else (posted or ""),
+        "salary_min": job.get("salary_min"),
+        "salary_max": job.get("salary_max"),
+        "source": job.get("source") or "",
+        "apply_url": p["url"],
+        "apply_ease": p["ease"],
+        "match": round(float(p["score"]), 3),
+        "use_resume": resume_label(p["resume"], labels),
+        "snippet": job.get("description_snippet") or "",
+        "added_at": added_at,
+    }
+
+
+# ── rendering ────────────────────────────────────────────────────────────────
+
+def _rel_age(iso: str, now: datetime) -> str:
+    ts = _posted_ts({"posted_at": iso})
+    if not ts:
+        return ""
+    hours = int((now.timestamp() - ts) // 3600)
+    if hours < 1:
+        return "just now"
+    if hours < 24:
+        return f"{hours}h ago"
+    return f"{hours // 24}d ago"
+
+
+def _salary(r: dict) -> str:
+    lo, hi = r.get("salary_min"), r.get("salary_max")
+    if not lo or not hi:
+        return ""
+    return f"${lo // 1000}k" if lo == hi else f"${lo // 1000}k–${hi // 1000}k"
+
+
+def _batch_label(iso: str) -> str:
+    try:
+        dt = datetime.fromisoformat(iso).astimezone(_ET)
+        return dt.strftime("%-I:%M %p ET") if os.name != "nt" else dt.strftime("%I:%M %p ET").lstrip("0")
+    except Exception:
+        return iso
+
+
+def _job_html(i: int, r: dict, now: datetime) -> str | None:
+    e = html.escape
+    url = safe_url(r.get("apply_url"))
+    if not url:
+        return None
+    ease = r.get("apply_ease", "unknown")
+    meta_bits = [b for b in (r.get("location"), r.get("work_type"),
+                             _rel_age(r.get("posted_at", ""), now), _salary(r)) if b]
+    remote = "1" if (r.get("work_type") == "Remote") else "0"
+    search = e(f"{r['title']} {r['company']} {r.get('location', '')}".lower(), quote=True)
+    snippet = r.get("snippet") or ""
+    details = (f'<details><summary>Description</summary><p>{e(snippet)}</p></details>'
+               if snippet else "")
+    return f"""<li class="job" data-ease="{e(ease)}" data-match="{r['match']:.3f}" data-remote="{remote}" data-search="{search}">
+  <div class="job-main">
+    <span class="num">{i}</span>
+    <div class="job-text">
+      <h3>{e(r['title'])}</h3>
+      <div class="company">{e(r['company'])}</div>
+      <div class="meta">{' · '.join(e(b) for b in meta_bits)}</div>
+      <div class="tags">
+        <span class="tag match">Match {round(r['match'] * 100)}%</span>
+        <span class="tag resume">Use resume: <b>{e(r['use_resume'])}</b></span>
+        <span class="tag ease ease-{e(ease)}">{e(EASE_LABEL.get(ease, ease))}</span>
+      </div>
+      {details}
+    </div>
+    <a class="apply" href="{e(url, quote=True)}" target="_blank" rel="noopener noreferrer">Apply</a>
+  </div>
+</li>"""
+
+
+_CSS = """
+:root{--bg:#f6f7fb;--card:#fff;--fg:#14172b;--muted:#5b6078;--line:#e3e5ef;--accent:#5b4bdb;--accent-fg:#fff;
+--easy:#11845b;--acct:#b45309;--unk:#5b6078}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1120;--card:#171a2e;--fg:#e8e9f3;--muted:#9aa0bd;--line:#272b45;
+--accent:#8b7cff;--accent-fg:#0f1120;--easy:#34d399;--acct:#fbbf24;--unk:#9aa0bd}}
+*{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;background:var(--bg);color:var(--fg);
+font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:920px;margin:0 auto;padding:24px 16px 64px}
+h1{font-size:1.6rem;margin:0 0 4px}.sub{color:var(--muted);margin:0 0 16px}
+.how{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 16px;margin:0 0 16px}
+.how p{margin:4px 0}
+.filters{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 12px;align-items:center}
+.filters input,.filters select{font:inherit;padding:6px 10px;border:1px solid var(--line);border-radius:8px;
+background:var(--card);color:var(--fg)}.filters input[type=search]{flex:1;min-width:180px}
+.batch{font-size:.85rem;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;margin:20px 0 8px}
+ol{list-style:none;margin:0;padding:0}
+.job{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin:0 0 10px}
+.job-main{display:flex;gap:12px;align-items:flex-start}.num{color:var(--muted);min-width:1.8em;padding-top:2px}
+.job-text{flex:1;min-width:0}h3{font-size:1.02rem;margin:0}.company{font-weight:600}
+.meta{color:var(--muted);font-size:.9rem}.tags{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.tag{font-size:.8rem;border:1px solid var(--line);border-radius:999px;padding:1px 9px}
+.ease-easy{color:var(--easy);border-color:currentColor}.ease-account{color:var(--acct);border-color:currentColor}
+.ease-unknown{color:var(--unk)}details{margin-top:6px;font-size:.9rem;color:var(--muted)}
+.apply{background:var(--accent);color:var(--accent-fg);text-decoration:none;font-weight:600;
+padding:8px 18px;border-radius:8px;white-space:nowrap;align-self:center}
+.apply:focus-visible,.filters :focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.empty{background:var(--card);border:1px dashed var(--line);border-radius:10px;padding:24px;text-align:center;color:var(--muted)}
+footer{margin-top:32px;color:var(--muted);font-size:.85rem}footer a{color:var(--accent)}
+@media (max-width:560px){.job-main{flex-wrap:wrap}.apply{width:100%;text-align:center}}
+"""
+
+_JS = """
+(function(){var f=document.getElementById('filters');if(!f)return;f.hidden=false;
+var q=document.getElementById('q'),ez=document.getElementById('ease'),mm=document.getElementById('minm'),
+rm=document.getElementById('remote'),cnt=document.getElementById('count'),items=[].slice.call(document.querySelectorAll('.job'));
+function run(){var s=q.value.trim().toLowerCase(),e=ez.value,m=parseFloat(mm.value),n=0;
+items.forEach(function(li){var ok=(!s||li.dataset.search.indexOf(s)>-1)&&(!e||li.dataset.ease===e)&&
+(parseFloat(li.dataset.match)>=m)&&(!rm.checked||li.dataset.remote==='1');li.hidden=!ok;if(ok)n++;});
+cnt.textContent=n+' shown';}
+[q,ez,mm,rm].forEach(function(el){el.addEventListener('input',run);el.addEventListener('change',run);});run();})();
+"""
+
+
+def render_page(*, heading: str, sub: str, jobs: list[dict], now: datetime,
+                updated_label: str, nav: str, empty_msg: str) -> str:
+    e = html.escape
+    batches: dict[str, list[dict]] = {}
+    for r in jobs:
+        batches.setdefault(r.get("added_at", ""), []).append(r)
+    parts, i = [], 1
+    for added_at in sorted(batches, reverse=True):
+        parts.append(f'<h2 class="batch">Added {e(_batch_label(added_at))}</h2><ol>')
+        for r in batches[added_at]:
+            item = _job_html(i, r, now)
+            if item:
+                parts.append(item)
+                i += 1
+        parts.append("</ol>")
+    body = "\n".join(parts) if jobs else f'<div class="empty">{e(empty_msg)}</div>'
+    filters = """<div class="filters" id="filters" hidden>
+  <input type="search" id="q" placeholder="Filter by title, company, location" aria-label="Filter jobs">
+  <select id="ease" aria-label="Apply type"><option value="">Any apply type</option>
+    <option value="easy">Quick apply</option><option value="unknown">External site</option>
+    <option value="account">Account required</option></select>
+  <select id="minm" aria-label="Minimum match"><option value="0">Any match</option>
+    <option value="0.6">60%+</option><option value="0.7">70%+</option></select>
+  <label><input type="checkbox" id="remote"> Remote only</label>
+  <span id="count" class="sub"></span>
+</div>""" if jobs else ""
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>{e(heading)}</title><style>{_CSS}</style></head>
+<body><main>
+<h1>{e(heading)}</h1>
+<p class="sub">{e(sub)}</p>
+<section class="how" aria-label="How to use this page">
+  <p><b>How to use:</b> work top to bottom. For each job, open <b>Apply</b> and submit using the resume named under <b>Use resume</b>.</p>
+  <p>Jobs marked <b>Account required</b> need a login on that site. Every job is listed only once; new ones are added through the day.</p>
+</section>
+{filters}
+{body}
+<footer>Updated {e(updated_label)} · {nav}</footer>
+</main><script>{_JS}</script></body></html>
+"""
+
+
+def render_archive_index(dates: list[str]) -> str:
+    e = html.escape
+    items = "".join(f'<li><a href="{e(d)}.html">{e(d)}</a></li>' for d in sorted(dates, reverse=True))
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow">
+<title>Job feed archive</title><style>{_CSS}</style></head><body><main>
+<h1>Archive</h1><p class="sub"><a href="../index.html">Back to today</a></p><ol class="archive">{items}</ol>
+</main></body></html>"""
+
+
+def write_outputs(out: Path, *, today: str, today_jobs: list[dict], batch: list[dict],
+                  now: datetime, cfg: dict, seen: dict | None) -> None:
+    updated = _batch_label(now.isoformat())
+    n = len(today_jobs)
+    base_nav = '<a href="latest.html">Latest batch</a> · <a href="archive/index.html">Archive</a> · <a href="jobs.json">jobs.json</a>'
+    index = render_page(
+        heading=f"New jobs — {today}",
+        sub=f"{n} of {cfg['daily_cap']} for today · sorted quick-apply first, then best match",
+        jobs=today_jobs, now=now, updated_label=updated, nav=base_nav,
+        empty_msg="No new jobs yet today. The next refresh runs within two hours.")
+    latest = render_page(
+        heading="Latest batch",
+        sub=f"Jobs added in the most recent run ({updated})",
+        jobs=batch, now=now, updated_label=updated,
+        nav='<a href="index.html">All of today</a> · <a href="archive/index.html">Archive</a>',
+        empty_msg="The last run found no new jobs that passed the filters.")
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "index.html").write_text(index, encoding="utf-8")
+    (out / "latest.html").write_text(latest, encoding="utf-8")
+    (out / ".nojekyll").write_text("", encoding="utf-8")
+    arch = out / "archive"
+    arch.mkdir(exist_ok=True)
+    (arch / f"{today}.html").write_text(index.replace('href="latest.html"', 'href="../latest.html"')
+                                        .replace('href="archive/index.html"', 'href="index.html"')
+                                        .replace('href="jobs.json"', 'href="../jobs.json"'),
+                                        encoding="utf-8")
+    dates = [p.stem for p in arch.glob("????-??-??.html")]
+    (arch / "index.html").write_text(render_archive_index(dates), encoding="utf-8")
+    if seen is not None:
+        (out / "jobs.json").write_text(json.dumps({
+            "date": today, "updated_at": now.isoformat(timespec="seconds"),
+            "daily_cap": cfg["daily_cap"], "count": n, "jobs": today_jobs,
+        }, indent=1), encoding="utf-8")
+        (out / "seen.json").write_text(json.dumps(seen, indent=0, sort_keys=True), encoding="utf-8")
+
+
+# ── main ─────────────────────────────────────────────────────────────────────
+
+def _emit_output(name: str, value: str) -> None:
+    path = os.environ.get("GITHUB_OUTPUT")
+    if path:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"{name}={value}\n")
+    print(f"{name}={value}")
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--out", required=True, help="Feed output directory (the job-feed repo checkout)")
+    ap.add_argument("--config", default=str(DEFAULT_CONFIG))
+    ap.add_argument("--check-budget", action="store_true",
+                    help="Only report whether today's cap is already reached (stdlib only)")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="Write preview pages but leave jobs.json / seen.json untouched")
+    args = ap.parse_args(argv)
+
+    out = Path(args.out)
+    cfg = load_config(Path(args.config))
+    now = now_et()
+    today = now.date().isoformat()
+    today_jobs = load_today(out, today)
+    budget = remaining_budget(len(today_jobs), cfg["daily_cap"])
+
+    if args.check_budget:
+        _emit_output("skip", "true" if budget <= 0 else "false")
+        return 0
+    if budget <= 0:
+        print(f"Daily cap of {cfg['daily_cap']} already reached for {today}; nothing to do.")
+        return 0
+
+    sys.path.insert(0, str(ROOT))
+    from aggregator import aggregate
+    from resume_matcher import load_resumes, match_resumes
+
+    jobs, meta = aggregate(max_results=5000, days=cfg["days"])
+    print(f"Fetched raw={meta['raw_total']} filtered={meta['filtered']} deduped={meta['deduped']}")
+    print(f"Per source: {meta['raw_counts']}")
+    ok, problems, warnings = health_check(meta, cfg)
+    for w in warnings:
+        print(f"::warning::{w}")
+    if not ok:
+        for p in problems:
+            print(f"::error::{p}")
+        print("Health check failed; leaving the published feed unchanged.")
+        return 2
+
+    resumes = load_resumes()
+    if not resumes:
+        print("::error::No resumes found in resumes/ — can't score jobs.")
+        return 2
+
+    def score_fn(job):
+        m = match_resumes(job, resumes)
+        return (m[0][0], m[0][1]) if m else ("", 0.0)
+
+    seen = load_seen(out)
+    prune_seen(seen, today)
+    picked, stats = select_jobs(jobs, seen, today_jobs, cfg, budget, score_fn)
+    added_at = now.isoformat(timespec="minutes")
+    batch = [to_record(p, cfg["resume_labels"], added_at) for p in picked]
+    for r in batch:
+        seen["ids"][r["id"]] = today
+        seen["keys"][job_key(r)] = today
+    all_today = today_jobs + batch
+
+    print(f"Selection: {json.dumps(stats)}")
+    print(f"Published {len(batch)} new jobs this run; {len(all_today)}/{cfg['daily_cap']} today.")
+    write_outputs(out, today=today, today_jobs=all_today, batch=batch, now=now, cfg=cfg,
+                  seen=None if args.dry_run else seen)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

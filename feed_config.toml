@@ -1,0 +1,69 @@
+# Settings for build_feed.py — the static "new jobs" page Muse works through.
+# Edit and push; the next scheduled run picks it up.
+
+# Only consider postings from the last N days.
+days = 3
+
+# Max NEW jobs published per day (US Eastern), across all runs. Runs fill this
+# up early; once it's reached, later runs that day skip fetching entirely.
+daily_cap = 60
+
+# Skip jobs whose best resume match is below this (0-1). Typical scores sit
+# around 0.55-0.60; 0.70+ is a strong match.
+min_match = 0.5
+
+# Max jobs from any single company per day, so one employer can't flood the page.
+per_company_max = 5
+
+# Staffing-agency / consulting postings (Robert Half, TEKsystems, ...). Off by
+# default, matching the dashboard.
+include_vendors = false
+
+# Fail-loud health gate: if a fetch comes back thinner than this, the run fails
+# and yesterday's page stays up instead of publishing a misleading empty list.
+# A normal fetch returns ~16,000-22,000 raw postings.
+min_raw_total = 5000
+required_sources = ["greenhouse"]
+
+# Regexes (case-insensitive) matched against title + description snippet.
+# Snippets are only ~300 chars, so a clearance requirement mentioned deep in a
+# description can slip through — the title usually carries it, though.
+exclude_clearance = [
+    '\bts\s*/\s*sci\b',
+    '\btop[\s-]secret\b',
+    '\bsecret clearance\b',
+    '\bsecurity clearance\b',
+    '\bclearance required\b',
+    '\bactive clearance\b',
+    '\bpolygraph\b',
+    '\bpublic trust clearance\b',
+    '\bu\.?s\.? citizens?(hip)?\s+(is\s+|are\s+)?(required|only)\b',
+    '\bmust be (a )?u\.?s\.? citizen',
+    '\brequires? u\.?s\.? citizenship\b',
+    '\bcitizenship required\b',
+    '\bu\.?s\.? persons? (only|required)\b',
+]
+
+# Regexes matched against the title only.
+exclude_manager_titles = [
+    '\bengineering manager\b',
+    '\b(software|development|technical|delivery) manager\b',
+    '\bmanager,?\s+(of\s+)?(software|engineering|development|data|platform)',
+    '^\s*(sr\.?\s+|senior\s+)?manager\b',
+    '\bdirector\b',
+    '\bhead of\b',
+    '\bvice president\b',
+    '\bvp\b',
+    '\bchief\b',
+    '\bcto\b',
+]
+
+# Public label shown in the "Use resume" column, keyed by resume filename.
+# Filenames contain your name and the page is public, so they're never shown —
+# unlisted files fall back to a label guessed from keywords in the filename.
+[resume_labels]
+"Nandu_AI_Python_Full_Stack_Engineer.pdf" = "AI / Python Full Stack"
+"Nandu Backend Developer.pdf" = "Backend"
+"Nandu Full Stack Developer - FrontEnd.pdf" = "Frontend Full Stack"
+"Nandu Senior Full Stack Developer.pdf" = "Senior Full Stack"
+"Nandu RESUME.pdf" = "General"

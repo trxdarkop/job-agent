@@ -349,12 +349,15 @@ def _tfidf_score(job_tokens: list[str], resume_tokens: list[str]) -> float:
     Compute a TF-IDF inspired relevance score.
     Measures how well the resume covers the job's important terms.
     """
-    if not job_tokens or not resume_tokens:
+    return _tfidf_score_set(job_tokens, set(resume_tokens))
+
+
+def _tfidf_score_set(job_tokens: list[str], resume_token_set: set[str]) -> float:
+    if not job_tokens or not resume_token_set:
         return 0.0
 
     # Term frequency in job description
     job_tf = Counter(job_tokens)
-    resume_token_set = set(resume_tokens)
 
     # Weight rarer job terms higher (inverse frequency proxy)
     total_job_terms = len(job_tokens)
@@ -375,6 +378,31 @@ def _tfidf_score(job_tokens: list[str], resume_tokens: list[str]) -> float:
             score += weight
 
     return score / max_possible if max_possible > 0 else 0.0
+
+
+# Resume-side features never change between jobs, but match_resumes used to
+# recompute them for every resume on every job — resumes are pages long while
+# job snippets are ~300 chars, so that repeated work was most of the scoring
+# time. Keyed on the text's hash so an edited resume never serves stale features.
+_RESUME_FEATURE_CACHE: dict[tuple[str, str], dict] = {}
+
+
+def _resume_features(resume_name: str, resume_text: str) -> dict:
+    key = (resume_name, hashlib.sha1(resume_text.encode("utf-8", "ignore")).hexdigest())
+    feats = _RESUME_FEATURE_CACHE.get(key)
+    if feats is None:
+        tokens = _tokenize(resume_text)
+        feats = {
+            "token_set": set(tokens),
+            "bigrams": set(_bigrams(tokens)),
+            "skills": _extract_skills(resume_text),
+            # Filename + first 400 chars of body, where the headline / summary
+            # opener lives ("Backend Developer with 5 years...").
+            "intents": _detect_intents(resume_name + " " + resume_text[:400]),
+            "lang": _detect_lang(resume_name),
+        }
+        _RESUME_FEATURE_CACHE[key] = feats
+    return feats
 
 
 def match_resumes(job: dict, resumes: dict[str, str]) -> list[tuple[str, float, dict]]:
@@ -402,18 +430,13 @@ def match_resumes(job: dict, resumes: dict[str, str]) -> list[tuple[str, float, 
 
     results = []
     for resume_name, resume_text in resumes.items():
-        resume_tokens = _tokenize(resume_text)
-        resume_bigrams = set(_bigrams(resume_tokens))
-        resume_skills = _extract_skills(resume_text)
-
-        # Resume intent comes from filename + first 400 chars of body (where the
-        # headline / professional summary opener lives — e.g. "Backend Developer
-        # with 5 years..." or "Frontend-focused Full Stack Engineer...").
-        resume_intent_text = resume_name + " " + resume_text[:400]
-        resume_intents = _detect_intents(resume_intent_text)
+        feats = _resume_features(resume_name, resume_text)
+        resume_bigrams = feats["bigrams"]
+        resume_skills = feats["skills"]
+        resume_intents = feats["intents"]
 
         # Signal 1: TF-IDF token overlap (25% weight)
-        tfidf = _tfidf_score(job_tokens, resume_tokens)
+        tfidf = _tfidf_score_set(job_tokens, feats["token_set"])
 
         # Signal 2: Bigram overlap — multi-word phrases (10% weight)
         if job_bigrams:
@@ -464,7 +487,7 @@ def match_resumes(job: dict, resumes: dict[str, str]) -> list[tuple[str, float, 
         # exactly 1.00 and two-thirds above 0.70, which destroyed the ranking the
         # score exists to provide. A convex blend of two [0,1] values stays in
         # [0,1] by construction — no clipping, no ties from clipping.
-        resume_lang = _detect_lang(resume_name)
+        resume_lang = feats["lang"]
         lang_fit = _LANG_FIT.get((job_lang, resume_lang), 0.5)
         composite = 0.80 * composite + 0.20 * lang_fit
 

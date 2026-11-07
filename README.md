@@ -22,6 +22,42 @@ python main.py fetch --days 5 --limit 50   # pull jobs into jobs.db
 python main.py dashboard                   # http://localhost:8502
 ```
 
+## Daily job feed (for Muse / any browser agent)
+
+A static page of **new jobs only**, rebuilt every 2 hours by GitHub Actions and
+served from GitHub Pages: `https://trxdarkop.github.io/job-feed/`. Each job has
+a plain Apply link, the resume to use, and whether it's a quick apply or needs
+an account. Nothing runs on a web server, so it loads instantly and never sleeps.
+
+- `index.html`: today's jobs, newest batch first. `latest.html`: just the
+  last run's batch. `jobs.json`: same data, machine-readable. `archive/`: past days.
+- **Never repeats a job.** Published jobs go into `seen.json` (by id and by
+  company + title).
+- **60 new jobs a day, filled early.** Once the day's cap is reached, the
+  remaining runs that day stop in seconds without fetching.
+- **Filters** (edit `feed_config.toml`, push, and the next run picks it up):
+  clearance / US-citizen-only and Manager/Director roles excluded, vendor
+  postings off, minimum match 0.5, at most 5 per company per day.
+- **Fails loudly.** If a fetch comes back suspiciously thin (fewer than 5,000
+  raw postings, or Greenhouse returns 0), the run goes red and the current page
+  stays up, instead of publishing an empty list as if it were real.
+- Marking a job Applied in the dashboard doesn't reach the feed. The two are
+  independent.
+
+Preview locally (writes pages, changes no state):
+```bash
+python build_feed.py --out feed_out --dry-run
+```
+
+One-time setup:
+1. Create a **public** repo `job-feed` (with a README). Under Settings → Pages,
+   deploy from branch `main` / root.
+2. Create a fine-grained token with access to **only** `job-feed`
+   (Contents: read and write).
+3. In this repo: Settings → Secrets and variables → Actions → add
+   `FEED_REPO_TOKEN`. `ADZUNA_APP_ID` / `ADZUNA_APP_KEY` are optional.
+4. Actions tab → "Job feed" → **Run workflow** to publish the first batch.
+
 ## Deploy (Streamlit Community Cloud — free tier)
 
 1. Go to https://share.streamlit.io → sign in with GitHub (grant access to this repo).

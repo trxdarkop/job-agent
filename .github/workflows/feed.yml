@@ -1,0 +1,66 @@
+name: Job feed
+
+on:
+  schedule:
+    - cron: "0 */2 * * *"
+  workflow_dispatch:
+
+# Never run two builds at once — they'd race on the feed repo's jobs.json/seen.json.
+concurrency:
+  group: job-feed
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Check out feed repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.FEED_REPO || 'trxdarkop/job-feed' }}
+          token: ${{ secrets.FEED_REPO_TOKEN }}
+          path: feed
+
+      # Stdlib-only: once today's cap is filled, the rest of the day's runs stop
+      # here in seconds instead of installing deps and fetching for nothing.
+      - name: Check today's budget
+        id: budget
+        run: python build_feed.py --check-budget --out feed
+
+      - name: Install dependencies
+        if: steps.budget.outputs.skip != 'true'
+        run: pip install -r requirements.txt
+
+      - name: Build feed
+        if: steps.budget.outputs.skip != 'true'
+        env:
+          ADZUNA_APP_ID: ${{ secrets.ADZUNA_APP_ID }}
+          ADZUNA_APP_KEY: ${{ secrets.ADZUNA_APP_KEY }}
+          USAJOBS_API_KEY: ${{ secrets.USAJOBS_API_KEY }}
+          USAJOBS_USER_AGENT: ${{ secrets.USAJOBS_USER_AGENT }}
+        run: python build_feed.py --out feed
+
+      - name: Publish
+        if: steps.budget.outputs.skip != 'true'
+        working-directory: feed
+        run: |
+          git config user.name "job-feed-bot"
+          git config user.email "job-feed-bot@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to publish."
+          else
+            git commit -m "Feed update $(TZ=America/New_York date '+%Y-%m-%d %H:%M %Z')"
+            git push
+          fi

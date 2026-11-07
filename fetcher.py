@@ -1,6 +1,8 @@
 import hashlib
+import html
 import logging
 import os
+import re
 import threading
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -132,9 +134,13 @@ def _is_valid_url(url: str) -> bool:
 def _snippet(html_or_text: str, max_chars: int = 300) -> str:
     if not html_or_text:
         return ""
-    import re
-    text = re.sub(r"<[^>]+>", " ", html_or_text)
-    text = re.sub(r"\s+", " ", text).strip()
+    # Greenhouse's `content` arrives entity-encoded (`&lt;div class=&quot;…`), so
+    # the tag regex alone matched nothing and the escaped markup leaked into the
+    # snippet — and from there into resume-match tokens ("div", "quot", "nbsp").
+    # Unescape before stripping tags, then again for entities that sat inside
+    # the markup (`&amp;nbsp;` → `&nbsp;` → nbsp).
+    text = re.sub(r"<[^>]+>", " ", html.unescape(html_or_text))
+    text = re.sub(r"\s+", " ", html.unescape(text)).strip()
     return text[:max_chars] + ("…" if len(text) > max_chars else "")
 
 

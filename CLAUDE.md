@@ -21,6 +21,12 @@ python -m streamlit run tailor_app.py
 # Print follow-ups due today
 python main.py follow-ups
 
+# Build the static job feed (preview: writes pages, changes no state)
+python build_feed.py --out feed_out --dry-run
+
+# Tests (plain scripts, no pytest)
+python tests/test_feed.py && python tests/test_browse_grouping.py && python tests/test_scoring.py
+
 # Install deps
 pip install -r requirements.txt
 ```
@@ -54,7 +60,7 @@ fetch_all_sources()      # parallel HTTP across ATS platforms (fetcher.py)
 
 - **`h1b_lookup.py`** — Scrapes h1bdata.info for LCA filings, caches in the `h1b_cache` table for 30 days. `get_cached_only()` is the dashboard's render-time path (no HTTP). `prefetch_companies()` is invoked behind an opt-in "Load H1B data" button (parallel HTTP via ThreadPoolExecutor). `classify(stats)` buckets into `heavy / active / moderate / historical / rare / none / unknown`.
 
-- **`resume_matcher.py`** — PDF/DOCX text extraction. Multi-signal scoring: TF-IDF + bigrams + skill-glossary overlap + **role-intent match** (intents: `backend / frontend / fullstack / ai / data / devops / mobile / senior / junior`). If `sentence-transformers` is installed, a 5th **semantic-embedding signal** replaces bigrams and absorbs part of the TF-IDF weight — embeddings are lazy-loaded (model: `all-MiniLM-L6-v2`, ~80MB) and cached in-process by text hash. Has skill alias map (`js → javascript`, `k8s → kubernetes`, etc.).
+- **`resume_matcher.py`** — PDF/DOCX text extraction. Multi-signal scoring: TF-IDF + bigrams + skill-glossary overlap + **role-intent match** (intents: `backend / frontend / fullstack / ai / data / devops / mobile / senior / junior`). If `sentence-transformers` is installed, a 5th **semantic-embedding signal** replaces bigrams and absorbs part of the TF-IDF weight — embeddings are lazy-loaded (model: `all-MiniLM-L6-v2`, ~80MB) and cached in-process by text hash. Has skill alias map (`js → javascript`, `k8s → kubernetes`, etc.). Resume-side features (token set, bigrams, skills, intents, lang) are computed once per resume and cached in `_RESUME_FEATURE_CACHE`, keyed by sha1 of the text. Before that, they were recomputed for every resume on every job. Measured 24.3s → 0.83s for 300 jobs × 5 resumes, with byte-identical scores; `SCORER_VERSION` was deliberately not bumped. If you change scoring math, bump `SCORER_VERSION`, but the feature cache needs no invalidation since it keys on text.
 
 - **`resume_tailor.py`** — Anchor-based parser (slices on "Professional Summary:", "Technical Skills:", etc.) + DOCX builder. Generates a tailored resume per job. Lazy-imported in `dashboard.py` to keep cold start fast.
 
@@ -65,6 +71,12 @@ fetch_all_sources()      # parallel HTTP across ATS platforms (fetcher.py)
 - **`dashboard.py`** — 5-page Streamlit UI (Browse / Tracker / Analytics / Follow-Ups / Resumes). Heavy on perf-critical caching (see below).
 
 - **`tailor_app.py`** — Standalone Streamlit app focused solely on the resume tailor. Imports CSS helpers from `dashboard.py`.
+
+- **`build_feed.py`** + **`feed_config.toml`** + **`.github/workflows/feed.yml`** — The static "new jobs" feed that the external browser agent (Muse) works through. It exists because the Streamlit app couldn't serve that use case on free hosting (see Deployment). Every 2 hours, Actions runs `aggregate()`, then: health gate → exclusions (clearance/citizen-only, manager titles, vendors) → seen-set dedup → `match_resumes` → apply-ease tag by URL host (quick apply / account required / external) → per-company cap → daily budget. It publishes `index.html`, `latest.html`, `jobs.json` and `archive/` to the **public** repo `trxdarkop/job-feed` (GitHub Pages), pushing via the `FEED_REPO_TOKEN` secret. State (`jobs.json` = today's list + budget, `seen.json` = dedup set, pruned after 60 days) lives in that feed repo, not here, so this repo gets no daily bot commits. Constraints:
+  - Top-level imports stay stdlib-only, because `--check-budget` runs before `pip install` so capped-out runs cost seconds.
+  - Never import `dashboard.py` from it (that pulls in Streamlit).
+  - Every rendered field goes through `html.escape`, and `safe_url` drops non-http(s) links (third-party data on a public page).
+  - Resume **filenames are never shown**, only labels from `[resume_labels]` (the filenames contain the user's name).
 
 ## SQLite Schema
 
