@@ -37,6 +37,16 @@ an account. Nothing runs on a web server, so it loads instantly and never sleeps
   embedded on company sites) or needs an account (Workday, iCIMS, ...).
 - **Alerts:** add a `SLACK_WEBHOOK_URL`, `DISCORD_WEBHOOK_URL`, or
   `WEBHOOK_URL` secret and each new batch posts there with a link to the feed.
+- **H1B badge** on every job (frequent / active / some / past / none),
+  using Labor Department filings from h1bdata.info, cached 30 days in the feed
+  repo. Includes an "H1B sponsors only" filter. If the lookup fails, the badge
+  is simply left off; it's never cached as "no sponsorship".
+- **Done checkboxes** on the page to track what's been applied to (saved in
+  that browser), plus a "Hide done" filter.
+- **Track it in your dashboard:** the dashboard's **📥 Feed Import** page loads
+  any day's feed. Tick what was applied to (or "Tick all"), and it adds those
+  jobs to your tracker as applied. It never moves a job back from interview,
+  offer, or rejected.
 - **Never repeats a job.** Published jobs go into `seen.json` (by id and by
   company + title).
 - **60 new jobs a day, filled early.** Once the day's cap is reached, the

@@ -42,6 +42,12 @@ ACCOUNT_HOSTS = ("myworkdayjobs.com", "amazon.jobs", "icims.com", "taleo.net",
 EASE_RANK = {"easy": 0, "unknown": 1, "account": 2}
 EASE_LABEL = {"easy": "Quick apply", "unknown": "External site", "account": "Account required"}
 
+H1B_TTL_DAYS = 30
+H1B_LABEL = {"heavy": "Frequent H1B sponsor", "active": "Active H1B sponsor",
+             "moderate": "Some H1B sponsorship", "historical": "Sponsored H1B in the past",
+             "rare": "Rare H1B sponsor", "none": "No H1B filings found"}
+H1B_SPONSOR_CLASSES = {"heavy", "active", "moderate"}
+
 
 def now_et() -> datetime:
     return datetime.now(_ET)
@@ -83,6 +89,49 @@ def prune_seen(seen: dict, today: str, keep_days: int = SEEN_RETENTION_DAYS) -> 
     cutoff = (datetime.fromisoformat(today) - timedelta(days=keep_days)).date().isoformat()
     for bucket in ("ids", "keys"):
         seen[bucket] = {k: d for k, d in seen[bucket].items() if d >= cutoff}
+
+
+def load_h1b(out: Path) -> dict:
+    try:
+        return json.loads((out / "h1b.json").read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def refresh_h1b(cache: dict, companies: list[str], today: str, lookup, classify,
+                workers: int = 2) -> tuple[int, int]:
+    """
+    Look up companies missing from the cache or older than H1B_TTL_DAYS.
+    `lookup(company)` returns stats, or None when the site couldn't be reached;
+    None is never cached, so an outage can't mark a sponsor as "no filings".
+    Returns (looked_up, failed).
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    cutoff = (datetime.fromisoformat(today) - timedelta(days=H1B_TTL_DAYS)).date().isoformat()
+    stale = [c for c in dict.fromkeys(companies) if c and (cache.get(c) or {}).get("fetched", "") < cutoff]
+    if not stale:
+        return 0, 0
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        results = list(ex.map(lookup, stale))
+    failed = 0
+    year = int(today[:4])
+    for company, stats in zip(stale, results):
+        if stats is None:
+            failed += 1
+            continue
+        by_year = stats.get("by_year") or {}
+        recent = sum(int(v) for k, v in by_year.items() if int(k) >= year - 1)
+        cache[company] = {"class": classify(stats), "total": int(stats.get("total") or 0),
+                          "recent": recent, "fetched": today}
+    return len(stale), failed
+
+
+def annotate_h1b(records: list[dict], cache: dict) -> None:
+    for r in records:
+        entry = cache.get(r.get("company") or "")
+        if entry:
+            r["h1b"] = entry["class"]
+            r["h1b_recent"] = entry.get("recent", 0)
 
 
 def job_key(job: dict) -> str:
@@ -307,7 +356,15 @@ def _job_html(i: int, r: dict, now: datetime) -> str | None:
     skills = r.get("matched_skills") or []
     skills_html = (f'<div class="skills">Matches your resume on: {e(", ".join(skills))}</div>'
                    if skills else "")
-    return f"""<li class="job" data-ease="{e(ease)}" data-match="{r['match']:.3f}" data-remote="{remote}" data-search="{search}">
+    h1b = r.get("h1b")
+    h1b_html = ""
+    if h1b in H1B_LABEL:
+        recent = r.get("h1b_recent") or 0
+        count = f" · {recent:,} filings, last 2 yrs" if recent else ""
+        h1b_html = f'<span class="tag h1b h1b-{e(h1b)}">{e(H1B_LABEL[h1b])}{e(count)}</span>'
+    sponsor = "1" if h1b in H1B_SPONSOR_CLASSES else "0"
+    jid = e(str(r.get("id") or ""), quote=True)
+    return f"""<li class="job" data-id="{jid}" data-ease="{e(ease)}" data-match="{r['match']:.3f}" data-remote="{remote}" data-h1b="{sponsor}" data-search="{search}">
   <div class="job-main">
     <span class="num">{i}</span>
     <div class="job-text">
@@ -318,11 +375,15 @@ def _job_html(i: int, r: dict, now: datetime) -> str | None:
         <span class="tag match">Match {round(r['match'] * 100)}%</span>
         <span class="tag resume">Use resume: <b>{e(r['use_resume'])}</b></span>
         <span class="tag ease ease-{e(ease)}">{e(EASE_LABEL.get(ease, ease))}</span>
+        {h1b_html}
       </div>
       {skills_html}
       {details}
     </div>
-    <a class="apply" href="{e(url, quote=True)}" target="_blank" rel="noopener noreferrer">Apply</a>
+    <div class="actions">
+      <a class="apply" href="{e(url, quote=True)}" target="_blank" rel="noopener noreferrer">Apply</a>
+      <label class="done-toggle" hidden><input type="checkbox" class="done-box"> Done</label>
+    </div>
   </div>
 </li>"""
 
@@ -350,23 +411,42 @@ ol{list-style:none;margin:0;padding:0}
 .tag{font-size:.8rem;border:1px solid var(--line);border-radius:999px;padding:1px 9px}
 .ease-easy{color:var(--easy);border-color:currentColor}.ease-account{color:var(--acct);border-color:currentColor}
 .ease-unknown{color:var(--unk)}.skills{font-size:.85rem;color:var(--muted);margin-top:4px}details{margin-top:6px;font-size:.9rem;color:var(--muted)}
+.h1b-heavy,.h1b-active{color:var(--easy);border-color:currentColor}.h1b-none{color:var(--muted)}
+.actions{display:flex;flex-direction:column;gap:6px;align-items:center;align-self:center}
 .apply{background:var(--accent);color:var(--accent-fg);text-decoration:none;font-weight:600;
-padding:8px 18px;border-radius:8px;white-space:nowrap;align-self:center}
+padding:8px 18px;border-radius:8px;white-space:nowrap}
+.done-toggle{font-size:.8rem;color:var(--muted);cursor:pointer;white-space:nowrap}
+.job.is-done{opacity:.5}.job.is-done h3{text-decoration:line-through}
 .apply:focus-visible,.filters :focus-visible{outline:3px solid var(--accent);outline-offset:2px}
 .empty{background:var(--card);border:1px dashed var(--line);border-radius:10px;padding:24px;text-align:center;color:var(--muted)}
 footer{margin-top:32px;color:var(--muted);font-size:.85rem}footer a{color:var(--accent)}
-@media (max-width:560px){.job-main{flex-wrap:wrap}.apply{width:100%;text-align:center}}
+@media (max-width:560px){.job-main{flex-wrap:wrap}.actions{width:100%}.apply{width:100%;text-align:center}}
 """
 
+# Progressive enhancement only: every job and Apply link is in the HTML without
+# JS. "Done" marks live in this browser's localStorage, so they're per browser
+# and best-effort — storage can be blocked, and every access is wrapped.
 _JS = """
-(function(){var f=document.getElementById('filters');if(!f)return;f.hidden=false;
+(function(){var KEY='jobfeed-done-v1',done={};
+function load(){try{done=JSON.parse(localStorage.getItem(KEY)||'{}')||{};}catch(e){done={};}}
+function save(){try{localStorage.setItem(KEY,JSON.stringify(done));}catch(e){}}
+load();
+var items=[].slice.call(document.querySelectorAll('.job'));
+items.forEach(function(li){var box=li.querySelector('.done-box'),lab=li.querySelector('.done-toggle');
+if(!box)return;lab.hidden=false;box.checked=!!done[li.dataset.id];li.classList.toggle('is-done',box.checked);
+box.addEventListener('change',function(){if(box.checked){done[li.dataset.id]=Date.now();}else{delete done[li.dataset.id];}
+li.classList.toggle('is-done',box.checked);save();if(window.__runFilters)window.__runFilters();});});
+var f=document.getElementById('filters');if(!f)return;f.hidden=false;
 var q=document.getElementById('q'),ez=document.getElementById('ease'),mm=document.getElementById('minm'),
-rm=document.getElementById('remote'),cnt=document.getElementById('count'),items=[].slice.call(document.querySelectorAll('.job'));
-function run(){var s=q.value.trim().toLowerCase(),e=ez.value,m=parseFloat(mm.value),n=0;
-items.forEach(function(li){var ok=(!s||li.dataset.search.indexOf(s)>-1)&&(!e||li.dataset.ease===e)&&
-(parseFloat(li.dataset.match)>=m)&&(!rm.checked||li.dataset.remote==='1');li.hidden=!ok;if(ok)n++;});
-cnt.textContent=n+' shown';}
-[q,ez,mm,rm].forEach(function(el){el.addEventListener('input',run);el.addEventListener('change',run);});run();})();
+rm=document.getElementById('remote'),hb=document.getElementById('h1b'),hd=document.getElementById('hidedone'),
+cnt=document.getElementById('count');
+function run(){var s=q.value.trim().toLowerCase(),e=ez.value,m=parseFloat(mm.value),n=0,d=0;
+items.forEach(function(li){var isDone=li.classList.contains('is-done');if(isDone)d++;
+var ok=(!s||li.dataset.search.indexOf(s)>-1)&&(!e||li.dataset.ease===e)&&(parseFloat(li.dataset.match)>=m)&&
+(!rm.checked||li.dataset.remote==='1')&&(!hb.checked||li.dataset.h1b==='1')&&(!hd.checked||!isDone);
+li.hidden=!ok;if(ok)n++;});cnt.textContent=n+' shown · '+d+' done';}
+window.__runFilters=run;
+[q,ez,mm,rm,hb,hd].forEach(function(el){el.addEventListener('input',run);el.addEventListener('change',run);});run();})();
 """
 
 
@@ -394,6 +474,8 @@ def render_page(*, heading: str, sub: str, jobs: list[dict], now: datetime,
   <select id="minm" aria-label="Minimum match"><option value="0">Any match</option>
     <option value="0.6">60%+</option><option value="0.7">70%+</option></select>
   <label><input type="checkbox" id="remote"> Remote only</label>
+  <label><input type="checkbox" id="h1b"> H1B sponsors only</label>
+  <label><input type="checkbox" id="hidedone"> Hide done</label>
   <span id="count" class="sub"></span>
 </div>""" if jobs else ""
     return f"""<!doctype html>
@@ -450,7 +532,7 @@ def render_rss(jobs: list[dict], feed_url: str, now: datetime) -> str:
 
 
 def write_outputs(out: Path, *, today: str, today_jobs: list[dict], batch: list[dict],
-                  now: datetime, cfg: dict, seen: dict | None) -> None:
+                  now: datetime, cfg: dict, seen: dict | None, h1b: dict | None = None) -> None:
     updated = _batch_label(now.isoformat())
     n = len(today_jobs)
     base_nav = ('<a href="latest.html">Latest batch</a> · <a href="archive/index.html">Archive</a> · '
@@ -478,14 +560,25 @@ def write_outputs(out: Path, *, today: str, today_jobs: list[dict], batch: list[
                                         .replace('href="jobs.json"', 'href="../jobs.json"')
                                         .replace('href="feed.xml"', 'href="../feed.xml"'),
                                         encoding="utf-8")
-    dates = [p.stem for p in arch.glob("????-??-??.html")]
-    (arch / "index.html").write_text(render_archive_index(dates), encoding="utf-8")
     if seen is not None:
-        (out / "jobs.json").write_text(json.dumps({
+        payload = json.dumps({
             "date": today, "updated_at": now.isoformat(timespec="seconds"),
             "daily_cap": cfg["daily_cap"], "count": n, "jobs": today_jobs,
-        }, indent=1), encoding="utf-8")
+        }, indent=1)
+        (out / "jobs.json").write_text(payload, encoding="utf-8")
+        # Per-day JSON so the dashboard's Feed Import page can pull any past day.
+        (arch / f"{today}.json").write_text(payload, encoding="utf-8")
         (out / "seen.json").write_text(json.dumps(seen, indent=0, sort_keys=True), encoding="utf-8")
+        if h1b is not None:
+            (out / "h1b.json").write_text(json.dumps(h1b, indent=0, sort_keys=True), encoding="utf-8")
+    # Keep the feed repo from growing forever: archive days past retention go.
+    cutoff = (datetime.fromisoformat(today) - timedelta(days=SEEN_RETENTION_DAYS)).date().isoformat()
+    for p in arch.glob("????-??-??.*"):
+        if p.stem < cutoff:
+            p.unlink()
+    dates = sorted({p.stem for p in arch.glob("????-??-??.html")}, reverse=True)
+    (arch / "index.html").write_text(render_archive_index(dates), encoding="utf-8")
+    (arch / "index.json").write_text(json.dumps({"dates": dates}), encoding="utf-8")
 
 
 # ── main ─────────────────────────────────────────────────────────────────────
@@ -545,6 +638,19 @@ def main(argv=None) -> int:
         print("::error::No resumes found in resumes/ — can't score jobs.")
         return 2
 
+    import resume_matcher
+    if cfg.get("semantic"):
+        resume_matcher.USE_SEMANTIC = None  # auto: on iff the model is installed
+        if resume_matcher._semantic_ready():
+            # One batched encode for every candidate is ~10x faster than
+            # embedding inside match_resumes one job at a time.
+            resume_matcher.embed_many([resume_matcher.semantic_job_text(j) for j in jobs])
+            print(f"Semantic matching on ({len(jobs)} jobs embedded).")
+        else:
+            print("::warning::semantic = true but sentence-transformers isn't installed; using keyword matching.")
+    else:
+        resume_matcher.USE_SEMANTIC = False
+
     def score_fn(job):
         m = match_resumes(job, resumes)
         if not m:
@@ -569,10 +675,19 @@ def main(argv=None) -> int:
         seen["keys"][job_key(r)] = today
     all_today = today_jobs + batch
 
+    h1b_cache = load_h1b(out)
+    if cfg.get("h1b", True) and all_today:
+        from h1b_lookup import _fetch_one, classify
+        looked, failed = refresh_h1b(h1b_cache, [r["company"] for r in all_today], today, _fetch_one, classify)
+        annotate_h1b(all_today, h1b_cache)
+        print(f"H1B: looked up {looked} companies ({failed} failed; failures retry next run).")
+        if looked and failed > looked / 2:
+            print("::warning::Most H1B lookups failed — h1bdata.info may be down. Badges will fill in later.")
+
     print(f"Selection: {json.dumps(stats)}")
     print(f"Published {len(batch)} new jobs this run; {len(all_today)}/{cfg['daily_cap']} today.")
     write_outputs(out, today=today, today_jobs=all_today, batch=batch, now=now, cfg=cfg,
-                  seen=None if args.dry_run else seen)
+                  seen=None if args.dry_run else seen, h1b=h1b_cache)
     if batch and not args.dry_run:
         from webhooks import configured_targets, notify_new_jobs
         if configured_targets():

@@ -21,6 +21,7 @@ except ImportError:
     pass
 
 from tracker import (
+    bulk_update_status,
     STATUSES,
     delete_job,
     export_csv,
@@ -1074,7 +1075,8 @@ def sidebar_nav():
 
     page = st.sidebar.radio(
         "Navigate",
-        ["🔍 Browse Jobs", "Vendors", "📋 Tracker", "📊 Analytics", "⏰ Follow-Ups", "📄 Resumes"],
+        ["🔍 Browse Jobs", "Vendors", "📋 Tracker", "📊 Analytics", "⏰ Follow-Ups", "📄 Resumes",
+         "📥 Feed Import"],
         label_visibility="collapsed",
     )
     # Adzuna setup hint
@@ -1090,7 +1092,7 @@ def sidebar_nav():
             )
 
     st.sidebar.divider()
-    if st.sidebar.button("♻️ Rescore all", use_container_width=True,
+    if st.sidebar.button("♻️ Rescore all", width="stretch",
                          help="Clear cached resume-match scores and recompute from scratch"):
         from tracker import purge_score_cache
         n = purge_score_cache()
@@ -1128,7 +1130,7 @@ def sidebar_nav():
         if _low_resource else
         "Fetching jobs from all sources — usually 30-60 seconds..."
     )
-    if st.sidebar.button("🔄 Fetch New Jobs", use_container_width=True, help="Pull latest postings from all sources"):
+    if st.sidebar.button("🔄 Fetch New Jobs", width="stretch", help="Pull latest postings from all sources"):
         with st.spinner(_fetch_spinner_msg):
             try:
                 from aggregator import aggregate
@@ -1434,13 +1436,13 @@ def _render_job_cards(
                 with c1:
                     if row_applied:
                         st.link_button("Apply ↗", job["apply_url"],
-                                       use_container_width=True,
+                                       width="stretch",
                                        help="Open posting in new tab")
                     else:
                         # ONE button: marks applied + opens URL in new background tab
                         # (post-rerun JS handles the tab open + focus-back).
                         if st.button("Apply ↗", key=f"{key_prefix}apply_{job['id']}",
-                                     use_container_width=True, type="primary",
+                                     width="stretch", type="primary",
                                      help="Marks as applied and opens the posting in a new tab"):
                             set_status(job["id"], "applied")
                             _invalidate_job_caches()
@@ -1453,7 +1455,7 @@ def _render_job_cards(
                 with c2:
                     if row_applied:
                         if st.button("Undo", key=f"{key_prefix}undo_{job['id']}",
-                                     use_container_width=True, help="Move back to Browse"):
+                                     width="stretch", help="Move back to Browse"):
                             set_status(job["id"], "saved")
                             _invalidate_job_caches()
                             st.session_state.setdefault("_just_applied", set()).discard(job["id"])
@@ -1461,7 +1463,7 @@ def _render_job_cards(
                             st.rerun()
                     else:
                         if st.button("Save", key=f"{key_prefix}save_{job['id']}",
-                                     help="Save to tracker", use_container_width=True):
+                                     help="Save to tracker", width="stretch"):
                             set_status(job["id"], "saved")
                             _invalidate_job_caches()
                             st.toast("Saved!")
@@ -1471,7 +1473,7 @@ def _render_job_cards(
                     if tailor_key not in st.session_state:
                         if st.button("✨ Tailor", key=f"{key_prefix}btn_{tailor_key}",
                                      help="Generate a tailored resume for this job",
-                                     use_container_width=True):
+                                     width="stretch"):
                             with st.spinner("Tailoring…"):
                                 from resume_tailor import tailor_resume
                                 result = tailor_resume(dict(job))
@@ -1488,7 +1490,7 @@ def _render_job_cards(
                             file_name=fname,
                             mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                             key=f"{key_prefix}dl_{tailor_key}",
-                            use_container_width=True,
+                            width="stretch",
                         )
 
             status_icon = STATUS_EMOJI.get(job["status"], "")
@@ -1658,7 +1660,7 @@ def _render_company_group(company, row, jobs_df, job_scores, company_stats, h1b_
                         unsafe_allow_html=True)
         with c_btn:
             label = "Hide" if is_open else f"View {int(row.roles)} ↓"
-            if st.button(label, key=f"{key_prefix}grp_{slug}", use_container_width=True):
+            if st.button(label, key=f"{key_prefix}grp_{slug}", width="stretch"):
                 open_set = st.session_state.setdefault("_browse_open_cos", set())
                 open_set.symmetric_difference_update({company})
                 st.rerun()
@@ -1671,7 +1673,7 @@ def _render_company_group(company, row, jobs_df, job_scores, company_stats, h1b_
                           key_prefix=key_prefix)
         if len(jobs_df) > inner_cap and not show_all:
             if st.button(f"Show all {len(jobs_df)} roles at {company}",
-                         key=f"{key_prefix}all_{slug}", use_container_width=True):
+                         key=f"{key_prefix}all_{slug}", width="stretch"):
                 st.session_state.setdefault("_browse_showall_cos", set()).add(company)
                 st.rerun()
 
@@ -1683,13 +1685,13 @@ def _pager(page: int, total_pages: int, label: str):
     st.markdown("---")
     cp, ci, cn = st.columns([1, 3, 1])
     with cp:
-        if page > 0 and st.button("← Prev", key="pg_prev", use_container_width=True):
+        if page > 0 and st.button("← Prev", key="pg_prev", width="stretch"):
             st.session_state["_browse_page"] = page - 1
             st.rerun()
     with ci:
         st.markdown(f'<div class="page-info">{label}</div>', unsafe_allow_html=True)
     with cn:
-        if page < total_pages - 1 and st.button("Next →", key="pg_next", use_container_width=True):
+        if page < total_pages - 1 and st.button("Next →", key="pg_next", width="stretch"):
             st.session_state["_browse_page"] = page + 1
             st.rerun()
 
@@ -1759,11 +1761,11 @@ def _browse_grouped_view(filtered, job_scores, company_stats, h1b_stats,
 
     c_exp, c_col, _sp = st.columns([1.2, 1.2, 4])
     with c_exp:
-        if st.button("Expand all", key="b_grp_expand_all", use_container_width=True):
+        if st.button("Expand all", key="b_grp_expand_all", width="stretch"):
             open_set.update(page_cos)
             st.rerun()
     with c_col:
-        if st.button("Collapse all", key="b_grp_collapse_all", use_container_width=True):
+        if st.button("Collapse all", key="b_grp_collapse_all", width="stretch"):
             open_set.difference_update(page_cos)
             st.rerun()
 
@@ -2053,7 +2055,7 @@ def page_browse():
                 unsafe_allow_html=True,
             )
         with col_btn:
-            if st.button("Load H1B data", use_container_width=True, key="prefetch_h1b"):
+            if st.button("Load H1B data", width="stretch", key="prefetch_h1b"):
                 with st.spinner(f"Looking up sponsorship history…"):
                     fetched = prefetch_companies(uncached, max_workers=12)
                     h1b_stats.update(fetched)
@@ -2317,7 +2319,7 @@ def page_vendors():
             )
             .sort_values(["Roles", "New_7d"], ascending=[False, False])
         )
-        st.dataframe(summary, use_container_width=True, height=360)
+        st.dataframe(summary, width="stretch", height=360)
 
         source_counts = vendor_df["source"].value_counts()
         pills_html = " ".join(
@@ -2363,7 +2365,7 @@ def page_vendors():
             st.markdown("---")
             cp, ci, cn = st.columns([1, 3, 1])
             with cp:
-                if page > 0 and st.button("Prev", key="vendor_pg_prev", use_container_width=True):
+                if page > 0 and st.button("Prev", key="vendor_pg_prev", width="stretch"):
                     st.session_state["_vendor_page"] = page - 1
                     st.rerun()
             with ci:
@@ -2373,7 +2375,7 @@ def page_vendors():
                     unsafe_allow_html=True,
                 )
             with cn:
-                if page < total_pages - 1 and st.button("Next", key="vendor_pg_next", use_container_width=True):
+                if page < total_pages - 1 and st.button("Next", key="vendor_pg_next", width="stretch"):
                     st.session_state["_vendor_page"] = page + 1
                     st.rerun()
 
@@ -2411,7 +2413,7 @@ def _job_card_expander(job: dict, key_prefix: str):
 
         col_save, col_apply, col_del = st.columns([1, 1, 1])
         with col_save:
-            if st.button("Save changes", key=f"{key_prefix}_save_{job['id']}", use_container_width=True):
+            if st.button("Save changes", key=f"{key_prefix}_save_{job['id']}", width="stretch"):
                 if new_status != job["status"]:
                     set_status(job["id"], new_status)
                 set_notes(job["id"], notes_val)
@@ -2420,9 +2422,9 @@ def _job_card_expander(job: dict, key_prefix: str):
                 st.toast("Saved!")
                 st.rerun()
         with col_apply:
-            st.link_button("Apply →", job["apply_url"], use_container_width=True)
+            st.link_button("Apply →", job["apply_url"], width="stretch")
         with col_del:
-            if st.button("🗑 Remove", key=f"{key_prefix}_del_{job['id']}", use_container_width=True):
+            if st.button("🗑 Remove", key=f"{key_prefix}_del_{job['id']}", width="stretch"):
                 delete_job(job["id"])
                 _invalidate_job_caches()
                 st.toast("Removed.")
@@ -2455,7 +2457,7 @@ def page_tracker():
     funnel_data = funnel_data.set_index("Stage")
 
     st.markdown("##### Application Pipeline")
-    st.bar_chart(funnel_data, use_container_width=True, height=160)
+    st.bar_chart(funnel_data, width="stretch", height=160)
     st.divider()
 
     # Two-column top-row: Saved | Applied
@@ -2520,6 +2522,120 @@ def page_follow_ups():
                     set_follow_up(job["id"], "")
                     _invalidate_job_caches()
                     st.rerun()
+
+
+def _feed_base_url() -> str:
+    url = os.environ.get("FEED_URL", "")
+    if not url:
+        try:
+            import tomllib
+            with open(Path(__file__).parent / "feed_config.toml", "rb") as f:
+                url = tomllib.load(f).get("feed_url", "")
+        except Exception:
+            url = ""
+    return (url.rstrip("/") + "/") if url else ""
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _fetch_feed_json(url: str) -> dict:
+    import requests
+    r = requests.get(url, timeout=15)
+    r.raise_for_status()
+    return r.json()
+
+
+def _feed_record_to_job(r: dict) -> dict:
+    """A jobs.json record → the dict shape upsert_jobs expects. Same ids as a local fetch."""
+    return {
+        "id": r["id"], "company": r.get("company") or "", "title": r.get("title") or "",
+        "location": r.get("location") or "", "apply_url": r.get("apply_url") or "",
+        "posted_at": r.get("posted_at") or datetime.now(timezone.utc).isoformat(),
+        "source": r.get("source") or "feed", "experience_level": r.get("experience_level") or "Mid",
+        "work_type": r.get("work_type") or "Onsite", "description_snippet": r.get("snippet") or "",
+        "salary_min": r.get("salary_min"), "salary_max": r.get("salary_max"),
+        "salary_currency": "USD" if r.get("salary_min") else None,
+        "is_vendor": 0, "vendor_name": "", "client_hint": "",
+    }
+
+
+def page_feed_import():
+    st.markdown('<p class="gradient-header">📥 Feed Import</p>', unsafe_allow_html=True)
+    st.markdown('<p class="page-subtitle">Bring the jobs from the daily feed into your tracker — '
+                'tick the ones Muse (or you) actually applied to.</p>', unsafe_allow_html=True)
+
+    base = st.text_input("Feed URL", value=_feed_base_url(), key="feed_import_url",
+                         help="The published job-feed page, e.g. https://you.github.io/job-feed/")
+    if not base:
+        st.info("Set `feed_url` in feed_config.toml (or the FEED_URL env var) to your published feed.")
+        return
+    base = base.rstrip("/") + "/"
+
+    try:
+        dates = _fetch_feed_json(base + "archive/index.json").get("dates", [])
+    except Exception:
+        dates = []
+    if not dates:
+        try:
+            dates = [_fetch_feed_json(base + "jobs.json").get("date")]
+        except Exception as e:
+            st.error(f"Couldn't reach the feed at {base} — {e}")
+            return
+    day = st.selectbox("Day", dates, key="feed_import_day")
+    try:
+        data = _fetch_feed_json(f"{base}archive/{day}.json")
+    except Exception:
+        try:
+            data = _fetch_feed_json(base + "jobs.json")
+        except Exception as e:
+            st.error(f"Couldn't load {day}: {e}")
+            return
+    records = [r for r in data.get("jobs", []) if r.get("id")]
+    if not records:
+        st.info("No jobs in the feed for that day.")
+        return
+
+    local_status = {j["id"]: j.get("status") for j in cached_all_jobs()}
+    already = sum(1 for r in records if local_status.get(r["id"]) in ("applied", "interview", "offer", "rejected"))
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Jobs in feed", len(records))
+    m2.metric("Already past 'saved'", already)
+    m3.metric("Not in tracker yet", sum(1 for r in records if r["id"] not in local_status))
+
+    select_all = st.checkbox("Tick all", key=f"feed_import_all_{day}",
+                             help="Use this when Muse worked through the whole list.")
+    df = pd.DataFrame([{
+        "Applied": select_all or local_status.get(r["id"]) == "applied",
+        "Title": r.get("title"), "Company": r.get("company"),
+        "Match": f"{round(float(r.get('match') or 0) * 100)}%",
+        "Resume": r.get("use_resume"), "Apply type": r.get("apply_ease"),
+        "In tracker": local_status.get(r["id"]) or "—",
+        "id": r["id"],
+    } for r in records])
+    edited = st.data_editor(
+        df, hide_index=True, width="stretch", key=f"feed_import_editor_{day}_{select_all}",
+        disabled=["Title", "Company", "Match", "Resume", "Apply type", "In tracker", "id"],
+        column_config={"Applied": st.column_config.CheckboxColumn("Applied"),
+                       "id": None},
+    )
+
+    c1, c2 = st.columns(2)
+    with c1:
+        if st.button("✓ Mark ticked as applied", type="primary", width="stretch"):
+            ticked = set(edited.loc[edited["Applied"], "id"])
+            # Never pull a job back to "applied" from interview/offer/rejected.
+            to_apply = [i for i in ticked if local_status.get(i) not in ("interview", "offer", "rejected")]
+            upsert_jobs([_feed_record_to_job(r) for r in records if r["id"] in ticked], notify=False)
+            bulk_update_status(to_apply, "applied")
+            _invalidate_job_caches()
+            st.toast(f"Marked {len(to_apply)} jobs as applied.")
+            st.rerun()
+    with c2:
+        if st.button("Add all to tracker as saved", width="stretch",
+                     help="Imports every job on this day without changing any existing status."):
+            new = upsert_jobs([_feed_record_to_job(r) for r in records], notify=False)
+            _invalidate_job_caches()
+            st.toast(f"Added {len(new)} new jobs to the tracker.")
+            st.rerun()
 
 
 def page_resumes():
@@ -2688,7 +2804,7 @@ def page_analytics():
                 data=csv_data,
                 file_name="job_applications.csv",
                 mime="text/csv",
-                use_container_width=True,
+                width="stretch",
             )
         with col_pdf_all:
             try:
@@ -2698,7 +2814,7 @@ def page_analytics():
                     data=pdf_bytes,
                     file_name=f"pipeline_{date.today().isoformat()}.pdf",
                     mime="application/pdf",
-                    use_container_width=True,
+                    width="stretch",
                 )
             except ImportError:
                 st.caption("Install reportlab to enable PDF export")
@@ -2710,7 +2826,7 @@ def page_analytics():
                     data=pdf_bytes,
                     file_name=f"applications_{date.today().isoformat()}.pdf",
                     mime="application/pdf",
-                    use_container_width=True,
+                    width="stretch",
                     disabled=not applied_jobs,
                 )
             except ImportError:
@@ -2764,6 +2880,8 @@ def main():
         page_follow_ups()
     elif page == "📄 Resumes":
         page_resumes()
+    elif page == "📥 Feed Import":
+        page_feed_import()
 
     # Runs whichever page rendered, so Apply works from Vendors and the
     # Applied tab too — not just Browse.

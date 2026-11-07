@@ -74,6 +74,9 @@ fetch_all_sources()      # parallel HTTP across ATS platforms (fetcher.py)
 - **`h1b_lookup.py`** — Scrapes h1bdata.info for LCA filings, caches in the `h1b_cache` table for 30 days. `get_cached_only()` is the dashboard's render-time path (no HTTP). `prefetch_companies()` is invoked behind an opt-in "Load H1B data" button (parallel HTTP via ThreadPoolExecutor). `classify(stats)` buckets into `heavy / active / moderate / historical / rare / none / unknown`.
 
 - **`resume_matcher.py`** — PDF/DOCX text extraction. Multi-signal scoring: TF-IDF + bigrams + skill-glossary overlap + **role-intent match** (intents: `backend / frontend / fullstack / ai / data / devops / mobile / senior / junior`). If `sentence-transformers` is installed, a 5th **semantic-embedding signal** replaces bigrams and absorbs part of the TF-IDF weight — embeddings are lazy-loaded (model: `all-MiniLM-L6-v2`, ~80MB) and cached in-process by text hash. Has skill alias map (`js → javascript`, `k8s → kubernetes`, etc.). Resume-side features (token set, bigrams, skills, intents, lang) are computed once per resume and cached in `_RESUME_FEATURE_CACHE`, keyed by sha1 of the text. Before that, they were recomputed for every resume on every job. Measured 24.3s → 0.83s for 300 jobs × 5 resumes, with byte-identical scores; `SCORER_VERSION` was deliberately not bumped. If you change scoring math, bump `SCORER_VERSION`, but the feature cache needs no invalidation since it keys on text.
+  - Semantic path: `USE_SEMANTIC` (None = auto on import), `embed_many` for batched encodes, and resumes embedded as overlapping ~800-char chunks scored by max-cosine, because MiniLM truncates at 256 tokens and a single embedding only "saw" the resume header.
+  - `scorer_cache_key` now includes `sem1-` after the version prefix when semantic is active. Previously installing sentence-transformers silently mixed keyword and semantic scores in `match_scores`.
+  - **Evaluated 2026-11-06 on 432 real jobs and not adopted:** rank correlation vs keyword 0.987, same resume 97% of the time, but +~75s per run and every score shifted ~+0.09. The feed has `semantic = false`.
 
 - **`resume_tailor.py`** — Anchor-based parser (slices on "Professional Summary:", "Technical Skills:", etc.) + DOCX builder. Generates a tailored resume per job. Lazy-imported in `dashboard.py` to keep cold start fast.
 
@@ -90,6 +93,10 @@ fetch_all_sources()      # parallel HTTP across ATS platforms (fetcher.py)
   - Never import `dashboard.py` from it (that pulls in Streamlit).
   - Every rendered field goes through `html.escape`, and `safe_url` drops non-http(s) links (third-party data on a public page).
   - Resume **filenames are never shown**, only labels from `[resume_labels]` (the filenames contain the user's name).
+  - **H1B:** per-company stats live in the feed repo's `h1b.json` (30-day TTL), looked up with `h1b_lookup._fetch_one`. That now returns `None` when every year request fails (site down or blocked), versus an empty-but-real result. `None` is never cached in either the feed or the dashboard's `h1b_cache` table; previously an outage was cached as "no filings" for 30 days.
+  - **Outputs:** `archive/YYYY-MM-DD.json` and `archive/index.json` feed the dashboard's **📥 Feed Import** page (`page_feed_import`), which upserts with `notify=False` so importing doesn't fire new-job webhooks, and never downgrades interview/offer/rejected. Archive files older than 60 days are pruned.
+  - **Workday:** `fetch_workday` reads each tenant's `jobFamilyGroup` facet per fetch and applies the tech-looking values (`_workday_tech_facets`). Keyword search can't replace this, because some tenants (NVIDIA) return search results by relevance, oldest-first. The unfiltered 240 newest at CVS were all pharmacy; what the filter dropped elsewhere was false positives ("Assistant Manager Front End"). `all_jobs: True` on a tenant opts out.
+  - `filter.py`'s front-end pattern blocklists retail/finance jargon (coach, cashier, team leader, assistant manager, lending, ...). It uses a blocklist rather than requiring "engineer" nearby, which would drop real roles like "Frontend Software Engineering Intern".
 
 ## SQLite Schema
 
@@ -146,6 +153,8 @@ The dashboard is performance-sensitive — Streamlit reruns the whole script on 
 - **Bulk scoring**: the eager path (sort = "✨ Best match" or min_match > 0) uses `cached_scores_for_jobs(rows_tuple, resumes_key)` — ONE cached call for the whole filtered set. Do not reintroduce a per-row `cached_match_for_job` loop there (one cache lookup per job per rerun cost seconds at a few hundred jobs). `cached_match_for_job` is still used for lazy per-page scoring.
 
 - **Vendor detection** happens at fetch time (`annotate_job_vendor` in the fetch pipeline). `_ensure_vendor_columns` only re-detects rows whose `is_vendor` is NULL (pre-migration DBs) — never re-run detection over all `is_vendor == 0` rows; that's every normal job × ~100 alias regexes per render.
+
+- **Widths**: use `width="stretch"`, never `use_container_width=` (deprecated, slated for removal, and it printed a warning on every render). `requirements.txt` pins `streamlit>=1.63`, the first version verified with `width=` on every widget used here; tested on 1.63 and 1.67.
 
 - **CSS**: `_build_css(dark_mode)` is `@st.cache_data`-wrapped (~30KB string). The CSS deliberately omits `backdrop-filter`, `animation: …infinite`, and per-card `fadeUp` keyframes — those caused flicker/jank on every rerun.
 

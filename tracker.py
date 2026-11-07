@@ -139,11 +139,12 @@ def purge_score_cache(keep_prefix: str = "") -> int:
         return cur.rowcount or 0
 
 
-def upsert_jobs(jobs: list[dict]) -> list[dict]:
+def upsert_jobs(jobs: list[dict], notify: bool = True) -> list[dict]:
     """
     Insert new jobs (preserving user-edit fields like notes/status), and bump
     last_update on duplicates. Returns the list of jobs that were *new* (not
-    already in the DB) — caller can fire webhooks on these.
+    already in the DB) — caller can fire webhooks on these. notify=False skips
+    the new-job webhooks (e.g. importing jobs you've already been shown).
     """
     init_db()
     now = datetime.now(timezone.utc).isoformat()
@@ -188,7 +189,7 @@ def upsert_jobs(jobs: list[dict]) -> list[dict]:
                 ),
             )
 
-    if newly_inserted:
+    if newly_inserted and notify:
         try:
             from webhooks import notify_new_jobs
             notify_new_jobs(newly_inserted)

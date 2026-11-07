@@ -43,7 +43,7 @@ with col_title:
     st.title("✨ Resume Tailor")
 with col_theme:
     icon = "🌙" if st.session_state.dark_mode else "☀️"
-    if st.button(icon, key="theme_toggle", use_container_width=True):
+    if st.button(icon, key="theme_toggle", width="stretch"):
         st.session_state.dark_mode = not st.session_state.dark_mode
         st.rerun()
 
@@ -109,7 +109,7 @@ for _, job in filtered.iterrows():
                 unsafe_allow_html=True,
             )
         with col_link:
-            st.link_button("Apply", job_dict["apply_url"], use_container_width=True,
+            st.link_button("Apply", job_dict["apply_url"], width="stretch",
                            key=f"link_{job_dict['id']}")
 
         st.markdown(
@@ -137,7 +137,7 @@ for _, job in filtered.iterrows():
             )
         with col_btn:
             tailor_key = f"{job_dict['id']}::{chosen_resume}"
-            if st.button("✨ Tailor", key=f"btn_{job_dict['id']}", use_container_width=True):
+            if st.button("✨ Tailor", key=f"btn_{job_dict['id']}", width="stretch"):
                 with st.spinner(f"Tailoring for {job_dict['title']} at {job_dict['company']}…"):
                     try:
                         # tailor_resume returns (docx_bytes, filename) or None
@@ -157,5 +157,5 @@ for _, job in filtered.iterrows():
                 file_name=suggested_name,
                 mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                 key=f"docx_{job_dict['id']}",
-                use_container_width=True,
+                width="stretch",
             )

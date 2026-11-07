@@ -15,6 +15,16 @@ daily_cap = 60
 # around 0.55-0.60; 0.70+ is a strong match.
 min_match = 0.5
 
+# Look up each company's H1B sponsorship history (h1bdata.info, cached 30 days).
+h1b = true
+
+# Embedding-based ("AI") matching. Measured 2026-11-06 on 432 real jobs: ranking
+# correlation with keyword matching 0.987, same resume picked 97% of the time —
+# but +~75s per run and every score inflated ~0.09 (min_match would need
+# re-tuning). Not worth it, so off. Turning it on also needs torch +
+# sentence-transformers installed in the workflow.
+semantic = false
+
 # Max jobs from any single company per day, so one employer can't flood the page.
 per_company_max = 5
 

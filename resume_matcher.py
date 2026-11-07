@@ -20,21 +20,27 @@ except ImportError:
 
 # Optional semantic-matching path. Loaded lazily so the (~80MB) model + torch
 # import don't slow the cold start of every CLI command.
-_SEMANTIC_AVAILABLE: bool | None = None
+#
+# USE_SEMANTIC: None = auto (on iff sentence-transformers is importable),
+# True/False = force. build_feed.py sets it from feed_config.toml; the
+# dashboard leaves it on auto, so small hosts without torch stay keyword-only.
+USE_SEMANTIC: bool | None = None
+_SEMANTIC_IMPORTABLE: bool | None = None
 _SEMANTIC_MODEL = None
 _EMBEDDING_CACHE: dict[str, list[float]] = {}
 
 
 def _semantic_ready() -> bool:
-    global _SEMANTIC_AVAILABLE, _SEMANTIC_MODEL
-    if _SEMANTIC_AVAILABLE is not None:
-        return _SEMANTIC_AVAILABLE
-    try:
-        from sentence_transformers import SentenceTransformer  # noqa
-        _SEMANTIC_AVAILABLE = True
-    except Exception:
-        _SEMANTIC_AVAILABLE = False
-    return _SEMANTIC_AVAILABLE
+    global _SEMANTIC_IMPORTABLE
+    if USE_SEMANTIC is False:
+        return False
+    if _SEMANTIC_IMPORTABLE is None:
+        try:
+            import sentence_transformers  # noqa: F401
+            _SEMANTIC_IMPORTABLE = True
+        except Exception:
+            _SEMANTIC_IMPORTABLE = False
+    return _SEMANTIC_IMPORTABLE
 
 
 def _get_model():
@@ -47,19 +53,38 @@ def _get_model():
     return _SEMANTIC_MODEL
 
 
+def _emb_key(text: str) -> str:
+    return hashlib.sha1(text.encode("utf-8", errors="ignore")).hexdigest()
+
+
+def embed_many(texts: list[str]) -> None:
+    """Embed every not-yet-cached text in one batched encode (much faster than one at a time)."""
+    if not _semantic_ready():
+        return
+    todo: dict[str, str] = {}
+    for t in texts:
+        if t:
+            k = _emb_key(t)
+            if k not in _EMBEDDING_CACHE:
+                todo.setdefault(k, t)
+    if not todo:
+        return
+    vecs = _get_model().encode(list(todo.values()), normalize_embeddings=True, batch_size=64)
+    for k, v in zip(todo, vecs):
+        _EMBEDDING_CACHE[k] = v.tolist()
+
+
 def _embed(text: str) -> list[float] | None:
     """Compute a unit-norm embedding for `text`. Cached by hash. Returns None on failure."""
     if not text or not _semantic_ready():
         return None
-    key = hashlib.sha1(text.encode("utf-8", errors="ignore")).hexdigest()
-    if key in _EMBEDDING_CACHE:
-        return _EMBEDDING_CACHE[key]
-    try:
-        vec = _get_model().encode([text], normalize_embeddings=True)[0].tolist()
-    except Exception:
-        return None
-    _EMBEDDING_CACHE[key] = vec
-    return vec
+    key = _emb_key(text)
+    if key not in _EMBEDDING_CACHE:
+        try:
+            embed_many([text])
+        except Exception:
+            return None
+    return _EMBEDDING_CACHE.get(key)
 
 
 def _cosine(a: list[float], b: list[float]) -> float:
@@ -69,19 +94,28 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return float(sum(x * y for x, y in zip(a, b)))
 
 
-def _semantic_score(job_text: str, resume_text: str) -> float:
-    """Semantic similarity in [0, 1]. Returns 0.0 if embedding unavailable."""
-    a = _embed(job_text)
-    if a is None:
+def _resume_chunks(text: str, size: int = 800, overlap: int = 150) -> list[str]:
+    # all-MiniLM-L6-v2 truncates input at 256 tokens (~1,000 chars), so one
+    # embedding of a 2-page resume only ever "saw" its header. Embed overlapping
+    # chunks instead and take the best-matching one per job.
+    text = re.sub(r"\s+", " ", text or "").strip()
+    if len(text) <= size:
+        return [text] if text else []
+    return [text[i:i + size] for i in range(0, len(text), size - overlap)][:16]
+
+
+def semantic_job_text(job: dict) -> str:
+    # The full description (feed only) says far more than the 300-char snippet;
+    # capped near the model's input limit.
+    body = job.get("description_full") or job.get("description_snippet") or ""
+    return f"{job.get('title') or ''}. {body}"[:1200]
+
+
+def _semantic_score(job_vec: list[float] | None, resume_vecs: list[list[float]]) -> float:
+    """Best chunk cosine, rescaled from [-1, 1] to [0, 1]. 0.0 if embeddings unavailable."""
+    if not job_vec or not resume_vecs:
         return 0.0
-    # Resume can be long — clip so embeddings stay focused, but keep enough to
-    # cover the skills/experience sections (often past the 2000-char mark on a
-    # 2-page resume), which were getting truncated before.
-    b = _embed(resume_text[:4000])
-    if b is None:
-        return 0.0
-    # Cosine sim is in [-1, 1]; clamp + rescale to [0, 1].
-    sim = _cosine(a, b)
+    sim = max(_cosine(job_vec, rv) for rv in resume_vecs)
     return max(0.0, min(1.0, (sim + 1.0) / 2.0))
 
 
@@ -428,6 +462,9 @@ def match_resumes(job: dict, resumes: dict[str, str]) -> list[tuple[str, float, 
     if not job_tokens:
         return [(name, 0.5, {}) for name in resumes]
 
+    use_semantic = _semantic_ready()
+    job_vec = _embed(semantic_job_text(job)) if use_semantic else None
+
     results = []
     for resume_name, resume_text in resumes.items():
         feats = _resume_features(resume_name, resume_text)
@@ -463,7 +500,11 @@ def match_resumes(job: dict, resumes: dict[str, str]) -> list[tuple[str, float, 
         # sentence-transformers model is available, it replaces the bigram
         # signal and absorbs part of the TF-IDF weight — embeddings capture
         # paraphrases and concept overlap that token matching misses.
-        semantic = _semantic_score(job_text, resume_text) if _semantic_ready() else 0.0
+        semantic = 0.0
+        if job_vec is not None:
+            chunks = _resume_chunks(resume_text)
+            embed_many(chunks)
+            semantic = _semantic_score(job_vec, [v for v in (_EMBEDDING_CACHE.get(_emb_key(c)) for c in chunks) if v])
 
         if semantic > 0:
             composite = (
@@ -530,7 +571,12 @@ def scorer_cache_key(resumes: dict[str, str]) -> str:
         h.update(name.encode("utf-8", "ignore"))
         h.update(b"\0")
         h.update(hashlib.sha1(resumes[name].encode("utf-8", "ignore")).digest())
-    return f"{SCORER_VERSION}:{h.hexdigest()[:12]}"
+    # Semantic and keyword-only scores use different weights, so they must not
+    # share cache entries (installing sentence-transformers used to silently mix
+    # them). The mode goes AFTER the version prefix because the dashboard's
+    # purge keeps rows by "<SCORER_VERSION>:" prefix.
+    mode = "sem1-" if _semantic_ready() else ""
+    return f"{SCORER_VERSION}:{mode}{h.hexdigest()[:12]}"
 
 
 def best_resume(job: dict, resumes: dict[str, str]) -> tuple[str, float] | None:

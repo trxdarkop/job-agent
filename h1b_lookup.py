@@ -81,17 +81,17 @@ def _normalize_company(name: str) -> str:
 
 # ── Scraper ───────────────────────────────────────────────────────────────────
 
-def _fetch_one_year(company_norm: str, year: int) -> list:
-    """Fetch a single year of LCA filings. Returns list of regex match tuples."""
+def _fetch_one_year(company_norm: str, year: int) -> list | None:
+    """Fetch a single year of LCA filings: list of regex match tuples, or None if the request failed."""
     # params= so company names with spaces/& are URL-encoded properly
     url = "https://h1bdata.info/index.php"
     try:
         resp = _SESSION.get(url, params={"em": company_norm, "year": year}, timeout=HTTP_TIMEOUT)
         if resp.status_code != 200:
-            return []
+            return None
         return _ROW_RE.findall(resp.text)
     except Exception:
-        return []
+        return None
 
 
 def _fetch_one(company: str, years_back: int = 5) -> dict | None:
@@ -108,13 +108,24 @@ def _fetch_one(company: str, years_back: int = 5) -> dict | None:
 
     # Fetch each year in parallel — h1bdata.info filters by year server-side
     all_rows: list = []
+    failed = 0
     with ThreadPoolExecutor(max_workers=min(years_back, 6)) as ex:
         futures = {ex.submit(_fetch_one_year, norm, y): y for y in years}
         for fut in as_completed(futures):
             try:
-                all_rows.extend(fut.result())
+                rows = fut.result()
             except Exception:
-                pass
+                rows = None
+            if rows is None:
+                failed += 1
+            else:
+                all_rows.extend(rows)
+
+    # Every request failed: the site is down or blocking us. Report "unknown"
+    # (None, never cached) rather than "no filings", which would be cached for
+    # 30 days and brand a heavy sponsor as one that never sponsors.
+    if failed == len(years):
+        return None
 
     if not all_rows:
         return {

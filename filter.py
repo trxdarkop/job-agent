@@ -6,7 +6,12 @@ TARGET_ROLE_PATTERNS = [
     re.compile(r"\bsoftware\s+(engineer|developer|dev)\b", re.I),
     re.compile(r"\bfull[\s\-]?stack\b", re.I),
     re.compile(r"\bback[\s\-]?end\b", re.I),
-    re.compile(r"\bfront[\s\-]?end\b", re.I),
+    # "Front End" is also retail/finance jargon (Walmart "Front End Coach",
+    # Target "Assistant Manager Front End", "Lending Manager (Front End)").
+    # A blocklist rather than requiring "engineer" nearby, which would drop real
+    # roles like "Frontend Software Engineering Intern" or "Front End Design Systems".
+    re.compile(r"^(?!.*\b(coach|cashier|team leader|assistant manager|store|retail|lending|loan|"
+               r"mortgage|guest|service & engagement)\b).*\bfront[\s\-]?end\b", re.I),
     re.compile(r"\b(ai|ml|machine\s+learning)\s+(engineer|developer|dev|researcher)\b", re.I),
     re.compile(r"\bpython\s+(developer|engineer)\b", re.I),
     re.compile(r"\bnode\.?js?\s+(developer|engineer)\b", re.I),

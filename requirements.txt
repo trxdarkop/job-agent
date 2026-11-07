@@ -1,5 +1,6 @@
 requests>=2.31.0
-streamlit>=1.30.0
+# 1.63+: uses width="stretch" (use_container_width was deprecated, slated for removal)
+streamlit>=1.63.0
 pandas>=2.0.0
 python-dateutil>=2.8.2
 python-dotenv>=1.0.0

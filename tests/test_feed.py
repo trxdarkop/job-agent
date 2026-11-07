@@ -265,6 +265,64 @@ def test_new_features():
     check("alert links to the feed", "https://example.com/feed/" in sent[0][1]["text"] if sent else False, True)
 
 
+def test_h1b_done_archive():
+    print("\n── h1b / done toggle / archive / role filter ──")
+    today = "2026-11-06"
+    cache = {"Fresh Co": {"class": "heavy", "total": 10, "recent": 5, "fetched": "2026-11-01"},
+             "Stale Co": {"class": "none", "total": 0, "recent": 0, "fetched": "2026-09-01"}}
+    calls = []
+
+    def lookup(c):
+        calls.append(c)
+        return None if c == "Down Co" else {"total": 50, "by_year": {"2026": 20, "2025": 10, "2019": 20}}
+
+    looked, failed = bf.refresh_h1b(cache, ["Fresh Co", "Stale Co", "Down Co", "Stale Co"], today,
+                                    lookup, lambda s: "active")
+    check("only stale/missing companies looked up (deduped)", sorted(calls), ["Down Co", "Stale Co"])
+    check("failed lookup counted", (looked, failed), (2, 1))
+    check("failed lookup NOT cached as 'no filings'", "Down Co" in cache, False)
+    check("recent = this + last year only", cache["Stale Co"]["recent"], 30)
+    check("fresh entry untouched", cache["Fresh Co"]["fetched"], "2026-11-01")
+
+    recs = [bf.to_record({"job": job(i, company=c), "url": f"https://jobs.lever.co/x/{i}", "ease": "easy",
+                          "resume": "r.pdf", "score": 0.7}, {}, NOW.isoformat())
+            for i, c in enumerate(["Fresh Co", "Down Co"])]
+    bf.annotate_h1b(recs, cache)
+    page = bf.render_page(heading="t", sub="s", jobs=recs, now=NOW, updated_label="u", nav="", empty_msg="e")
+    check("sponsor badge rendered", "Frequent H1B sponsor" in page, True)
+    check("sponsor job flagged for the H1B filter", page.count('data-h1b="1"'), 1)
+    check("unknown company gets no badge", "Down Co" in page and page.count("h1b-") >= 1, True)
+    check("every job has a done checkbox", page.count('class="done-box"'), 2)
+    check("done checkbox hidden without JS", page.count('class="done-toggle" hidden'), 2)
+
+    import h1b_lookup
+    orig = h1b_lookup._fetch_one_year
+    h1b_lookup._fetch_one_year = lambda norm, year: None
+    try:
+        check("h1b: every request failing -> None (unknown), not 0 filings", h1b_lookup._fetch_one("Acme"), None)
+    finally:
+        h1b_lookup._fetch_one_year = orig
+
+    with tempfile.TemporaryDirectory() as d:
+        out = pathlib.Path(d)
+        (out / "archive").mkdir()
+        (out / "archive" / "2000-01-01.html").write_text("old")
+        (out / "archive" / "2000-01-01.json").write_text("{}")
+        bf.write_outputs(out, today=NOW.date().isoformat(), today_jobs=recs, batch=recs, now=NOW, cfg=CFG,
+                         seen=empty_seen(), h1b=cache)
+        check("archive older than retention pruned", (out / "archive" / "2000-01-01.json").exists(), False)
+        idx = json.loads((out / "archive" / "index.json").read_text())
+        check("archive index lists today", idx["dates"], [NOW.date().isoformat()])
+        check("h1b cache persisted", json.loads((out / "h1b.json").read_text())["Fresh Co"]["class"], "heavy")
+
+    from filter import matches_role
+    check("retail 'Front End Coach' rejected", matches_role("Front End Coach"), False)
+    check("'Assistant Manager Front End' rejected",
+          matches_role("Executive Team Leader - Service & Engagement (Assistant Manager Front End)"), False)
+    check("real 'Frontend Software Engineering Intern' kept", matches_role("Frontend Software Engineering Intern"), True)
+    check("real 'Front End Design Systems' kept", matches_role("Principal Associate, Front End Design Systems"), True)
+
+
 def main():
     print("=" * 62)
     print("Feed builder suite")
@@ -278,7 +336,8 @@ def main():
     test_labels_no_filename_leak()
     test_outputs_roundtrip_and_check_budget()
     test_new_features()
-    failed =[n for ok, n in RESULTS if not ok]
+    test_h1b_done_archive()
+    failed = [n for ok, n in RESULTS if not ok]
     print("\n" + "=" * 62)
     print(f"{len(RESULTS) - len(failed)}/{len(RESULTS)} passed")
     for n in failed:

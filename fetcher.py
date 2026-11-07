@@ -811,11 +811,57 @@ def fetch_amazon() -> list[dict]:
     return results
 
 
+_WORKDAY_TECH_FAMILY = re.compile(
+    r"software|technolog|information tech|\bdata\b|digital|developer|\btech\b|engineering|"
+    r"\bai\b|machine learning|cyber|cloud|platform", re.I)
+_WORKDAY_IT = re.compile(r"\bIT\b")  # case-sensitive: "IT", not "it"
+
+
+def _workday_tech_facets(api_url: str) -> dict:
+    """
+    {facetParameter: [value ids]} selecting the tenant's tech job families, or
+    {} to fetch everything.
+
+    Without this, the 240 newest postings are whatever the employer posted
+    last — for CVS Health (19k open roles) that's 240 pharmacy jobs and zero
+    software ones. Keyword search isn't a substitute: some tenants (NVIDIA)
+    return search results by relevance, oldest-first, which breaks recency.
+    Job-family facets keep Workday's newest-first order. They're read per
+    fetch from the tenant itself, so there are no facet ids to maintain.
+    """
+    try:
+        resp = SESSION.post(api_url, json={"appliedFacets": {}, "limit": 1, "offset": 0, "searchText": ""},
+                            timeout=TIMEOUT, headers={"Accept": "application/json"})
+        facets = resp.json().get("facets", []) if resp.status_code == 200 else []
+    except Exception:
+        return {}
+
+    def tech_ids(values):
+        return [v["id"] for v in values or [] if v.get("id") and
+                (_WORKDAY_TECH_FAMILY.search(v.get("descriptor") or "")
+                 or _WORKDAY_IT.search(v.get("descriptor") or ""))]
+
+    for f in facets:
+        param = f.get("facetParameter") or ""
+        if re.search(r"job.?family", param, re.I):
+            ids = tech_ids(f.get("values"))
+            if ids:
+                return {param: ids}
+        for sub in f.get("values") or []:  # some tenants nest facet groups one level
+            sub_param = sub.get("facetParameter") or ""
+            if "values" in sub and re.search(r"job.?family", sub_param, re.I):
+                ids = tech_ids(sub["values"])
+                if ids:
+                    return {sub_param: ids}
+    return {}
+
+
 def fetch_workday(tenant: dict) -> list[dict]:
     """
     Generic Workday careers fetcher. tenant is a dict with keys:
       name (display name), host (e.g. 'wd5'), tenant (e.g. 'nvidia'),
-      site (e.g. 'NVIDIAExternalCareerSite'), search_text (optional, default '')
+      site (e.g. 'NVIDIAExternalCareerSite'), search_text (optional, default ''),
+      all_jobs (optional: True skips the tech job-family filter)
     """
     name = tenant["name"]
     host = tenant["host"]
@@ -825,6 +871,7 @@ def fetch_workday(tenant: dict) -> list[dict]:
 
     api_url = f"https://{t}.{host}.myworkdayjobs.com/wday/cxs/{t}/{site}/jobs"
     site_url_prefix = f"https://{t}.{host}.myworkdayjobs.com/{site}"
+    applied_facets = {} if tenant.get("all_jobs") else _workday_tech_facets(api_url)
 
     results = []
     page_size = 20
@@ -832,7 +879,7 @@ def fetch_workday(tenant: dict) -> list[dict]:
 
     for offset in range(0, max_pages * page_size, page_size):
         body = {
-            "appliedFacets": {},
+            "appliedFacets": applied_facets,
             "limit": page_size,
             "offset": offset,
             "searchText": search_text,
