@@ -139,7 +139,7 @@ def _safe_posted_at_key(j: dict):
 
 
 def aggregate(max_results: int = 1000, days: int = 14, per_company_cap: int = 40,
-              max_workers: int | None = None) -> tuple[list[dict], dict]:
+              max_workers: int | None = None, sources: "set[str] | None" = None) -> tuple[list[dict], dict]:
     """
     Returns (jobs, meta) where meta has per-source counts and totals.
     jobs is sorted by posted_at desc, capped at max_results.
@@ -155,6 +155,8 @@ def aggregate(max_results: int = 1000, days: int = 14, per_company_cap: int = 40
     kwargs = {"days": days}
     if max_workers is not None:
         kwargs["max_workers"] = max_workers
+    if sources:
+        kwargs["sources"] = set(sources)
     raw_jobs, raw_counts = fetch_all_sources(**kwargs)
     logger.info("Raw fetched: %d jobs total (%s)", len(raw_jobs), raw_counts)
 

@@ -642,7 +642,11 @@ def main(argv=None) -> int:
                     help="Only report whether today's cap is already reached (stdlib only)")
     ap.add_argument("--dry-run", action="store_true",
                     help="Fetch and select, but write nothing (sheet: print the rows instead)")
+    ap.add_argument("--sources",
+                    help="Comma-separated sources to fetch (e.g. workday). Default: all. Used by the "
+                         "PC-side task for sources GitHub's servers are blocked from.")
     args = ap.parse_args(argv)
+    only_sources = {s.strip().lower() for s in (args.sources or "").split(",") if s.strip()}
 
     cfg = load_config(Path(args.config))
     now = now_et()
@@ -684,10 +688,20 @@ def main(argv=None) -> int:
     from aggregator import aggregate
     from resume_matcher import _extract_skills, _resume_features, load_resumes, match_resumes
 
-    jobs, meta = aggregate(max_results=5000, days=cfg["days"])
+    jobs, meta = aggregate(max_results=5000, days=cfg["days"], sources=only_sources or None)
     print(f"Fetched raw={meta['raw_total']} filtered={meta['filtered']} deduped={meta['deduped']}")
     print(f"Per source: {meta['raw_counts']}")
-    ok, problems, warnings = health_check(meta, cfg)
+    gate_cfg = cfg
+    if only_sources:
+        # A partial run can't be judged by the whole-fetch thresholds. Instead each
+        # requested source must return something, or the run fails loudly.
+        unknown = only_sources - set(meta["raw_counts"])
+        if unknown:
+            print(f"::error::Unknown source(s): {', '.join(sorted(unknown))}")
+            return 2
+        gate_cfg = dict(cfg, min_raw_total=0, required_sources=sorted(only_sources))
+        meta = dict(meta, raw_counts={k: v for k, v in meta["raw_counts"].items() if k in only_sources})
+    ok, problems, warnings = health_check(meta, gate_cfg)
     for w in warnings:
         print(f"::warning::{w}")
     if not ok:
@@ -787,5 +801,28 @@ def main(argv=None) -> int:
     return 0
 
 
+def _load_dotenv(path: Path) -> None:
+    """Stdlib .env reader (this module must import without third-party packages).
+
+    Only run when invoked as a script, never from main(): tests call main()
+    directly, and they must never pick up the real SHEET_* values from a local
+    .env and write fake jobs into the real sheet. Existing environment wins, as
+    with python-dotenv's default.
+    """
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key, value = key.strip(), value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
 if __name__ == "__main__":
+    _load_dotenv(ROOT / ".env")
     sys.exit(main())

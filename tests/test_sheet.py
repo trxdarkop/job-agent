@@ -225,6 +225,72 @@ def test_build_runs():
     finally:
         s.close()
 
+    print("\n── partial runs (--sources) ──")
+    seen_sources = []
+
+    def spy_aggregate(**kw):
+        seen_sources.append(kw.get("sources"))
+        return list(JOBS), dict(HEALTHY, raw_counts={"greenhouse": 0, "workday": 8000, "lever": 0})
+    aggregator.aggregate = spy_aggregate
+    s = MockSheet()
+    try:
+        JOBS[:] = [fake_job(i) for i in range(500, 503)]
+        rc, out = run(["--sink", "sheet", "--config", cfg, "--state-dir", state, "--sources", "workday"], s)
+        check("--sources workday passes {'workday'} to the fetch", seen_sources[-1], {"workday"})
+        check("partial run: a 20k-raw-total threshold doesn't apply, rows added", (rc, len(s.rows)), (0, 3))
+        check("partial run: no warnings about the sources it didn't fetch", "returned 0 jobs" in out, False)
+
+        aggregator.aggregate = lambda **kw: (list(JOBS), dict(HEALTHY, raw_counts={"workday": 0, "greenhouse": 9000}))
+        rc, out = run(["--sink", "sheet", "--config", cfg, "--state-dir", state, "--sources", "workday"], s)
+        check("partial run fails loudly if the requested source returns 0", (rc, len(s.rows)), (2, 3))
+
+        rc, out = run(["--sink", "sheet", "--config", cfg, "--state-dir", state, "--sources", "nosuchsource"], s)
+        check("unknown source name: exit 2", rc, 2)
+    finally:
+        s.close()
+        aggregator.aggregate = lambda **kw: (list(JOBS), dict(HEALTHY))
+
+    print("\n── fetch_all_sources(sources=...) ──")
+    import fetcher
+    called = []
+    real = {n: getattr(fetcher, n) for n in ("fetch_greenhouse", "fetch_workday", "fetch_amazon", "fetch_himalayas")}
+    fetcher.fetch_greenhouse = lambda slug: called.append("greenhouse") or []
+    fetcher.fetch_workday = lambda t: called.append("workday") or []
+    fetcher.fetch_amazon = lambda: called.append("amazon") or []
+    fetcher.fetch_himalayas = lambda days=5: called.append("himalayas") or []
+    for n in ("fetch_lever", "fetch_ashby", "fetch_workable", "fetch_smartrecruiters", "fetch_remoteok", "fetch_adzuna",
+              "fetch_weworkremotely", "fetch_themuse", "fetch_usajobs", "fetch_arbeitnow", "fetch_jobicy",
+              "fetch_remotive"):
+        real[n] = getattr(fetcher, n)
+        setattr(fetcher, n, lambda *a, _n=n, **k: called.append(_n) or [])
+    try:
+        fetcher.fetch_all_sources(sources={"workday"})
+        check("only workday tasks ran", set(called), {"workday"})
+        check("one task per configured tenant", len(called), len(fetcher.WORKDAY_COMPANIES))
+        called.clear()
+        fetcher.fetch_all_sources()
+        check("no filter: other sources run too", {"greenhouse", "amazon", "workday"} <= set(called), True)
+    finally:
+        for n, f in real.items():
+            setattr(fetcher, n, f)
+
+    print("\n── .env loading ──")
+    keep = os.environ.pop("SHEET_WEBHOOK_URL", None)
+    try:
+        envfile = tmp / "dot.env"
+        envfile.write_text('# c\nSHEET_WEBHOOK_URL="http://x/exec"\nOTHER=1\n', encoding="utf-8")
+        os.environ["OTHER"] = "kept"
+        bf._load_dotenv(envfile)
+        check("loads quoted values", os.environ.get("SHEET_WEBHOOK_URL"), "http://x/exec")
+        check("existing environment wins", os.environ.get("OTHER"), "kept")
+        check("main() itself never reads .env (tests must not touch the real sheet)",
+              "SHEET_WEBHOOK_URL" in bf.main.__code__.co_names and "_load_dotenv" in bf.main.__code__.co_names, False)
+    finally:
+        os.environ.pop("SHEET_WEBHOOK_URL", None)
+        os.environ.pop("OTHER", None)
+        if keep is not None:
+            os.environ["SHEET_WEBHOOK_URL"] = keep
+
     print("\n── health gate ──")
     s = MockSheet()
     try:

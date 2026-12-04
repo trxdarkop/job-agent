@@ -106,6 +106,27 @@ python build_feed.py --sink sheet --dry-run
 `python build_feed.py --sink page --out feed_out --dry-run` still writes the
 old static HTML preview.
 
+### Workday jobs come from your PC, not GitHub
+
+Workday answers GitHub's servers with HTTP 429 (a block on GitHub's shared IP
+addresses), so the cloud run gets almost no Workday jobs (about 40 of ~8,000).
+Your own internet connection isn't blocked. A Windows scheduled task,
+**JobQueue Workday (PC)**, runs `run_workday_local.ps1` at 6:02 AM and every 90
+minutes after that (9 runs, until 6:02 PM local time). It fetches only Workday
+and adds the new jobs to the same sheet. The sheet is the shared memory, so
+nothing is added twice.
+
+- It only runs while the PC is on and you're signed in. If the PC was asleep, it
+  catches up when it wakes. Nothing is lost, because each run looks back 5 days.
+- It needs `SHEET_WEBHOOK_URL` and `SHEET_SECRET` in `.env` (gitignored).
+- Log: `.feed_state\local_workday.log`. A failed run ends with a non-zero
+  `exit code`, and a blocked Workday makes it fail rather than add nothing quietly.
+- Run it now: `Start-ScheduledTask -TaskName "JobQueue Workday (PC)"`
+- Remove it: `Unregister-ScheduledTask -TaskName "JobQueue Workday (PC)" -Confirm:$false`
+- Re-create it on another PC: see the `Register-ScheduledTask` block in
+  CLAUDE.md. Its times are offset from the cloud runs (6:17, 7:47, ... Eastern)
+  so the two never run at the same moment.
+
 ## Keeping the company list healthy
 
 Companies switch hiring systems without notice. When they do, their old board

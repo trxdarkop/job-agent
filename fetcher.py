@@ -1430,7 +1430,8 @@ def _coerce_int(v) -> int | None:
         return None
 
 
-def fetch_all_sources(max_workers: int = 16, days: int = 5) -> tuple[list[dict], dict[str, int]]:
+def fetch_all_sources(max_workers: int = 16, days: int = 5,
+                      sources: "set[str] | None" = None) -> tuple[list[dict], dict[str, int]]:
     """
     Fetch from all ATS sources in parallel. Returns (jobs, counts_per_source).
 
@@ -1471,6 +1472,10 @@ def fetch_all_sources(max_workers: int = 16, days: int = 5) -> tuple[list[dict],
     tasks.append(("jobicy", None))
     tasks.append(("remotive", None))
     tasks.append(("himalayas", None))
+    # Optionally fetch only some sources (e.g. {"workday"}: the one GitHub's servers
+    # can't reach, fetched from the user's own PC instead).
+    if sources:
+        tasks = [t for t in tasks if t[0] in sources]
 
     all_jobs: list[dict] = []
     counts: dict[str, int] = {
