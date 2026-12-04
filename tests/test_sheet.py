@@ -271,9 +271,21 @@ def test_build_runs():
         check("only workday tasks ran", set(called), {"workday"})
         check("one task per configured tenant", len(called), len(fetcher.WORKDAY_COMPANIES))
         called.clear()
+        fetcher.STATE_DIR = None    # earlier build_feed.main() calls in this process set it
         fetcher.fetch_all_sources()
-        check("no filter: other sources run too", {"greenhouse", "amazon", "workday", "staffing"} <= set(called), True)
+        check("no state dir (dashboard): the slow staffing reader is skipped",
+              ({"greenhouse", "amazon", "workday"} <= set(called), "staffing" in called), (True, False))
+        called.clear()
+        fetcher.STATE_DIR = "unused-by-stub"
+        fetcher.fetch_all_sources()
+        check("with a state dir (feed run): staffing runs too",
+              {"greenhouse", "amazon", "workday", "staffing"} <= set(called), True)
+        fetcher.STATE_DIR = None
+        called.clear()
+        fetcher.fetch_all_sources(sources={"staffing"})
+        check("asked for by name: staffing runs even without a state dir", called, ["staffing"])
     finally:
+        fetcher.STATE_DIR = None
         staffing_sources.fetch_staffing = real_staffing
         for n, f in real.items():
             setattr(fetcher, n, f)

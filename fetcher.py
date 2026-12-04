@@ -1476,7 +1476,11 @@ def fetch_all_sources(max_workers: int = 16, days: int = 5,
     tasks.append(("jobicy", None))
     tasks.append(("remotive", None))
     tasks.append(("himalayas", None))
-    tasks.append(("staffing", None))   # Robert Half, Experis, Dexian (staffing_sources.py)
+    # Robert Half, Experis, Dexian (staffing_sources.py). It downloads one page per job,
+    # so it only runs where its page cache lives (the feed run's --state-dir) or when
+    # asked for by name; the dashboard's fetch would otherwise take many minutes.
+    if STATE_DIR or (sources and "staffing" in sources):
+        tasks.append(("staffing", None))
     # Optionally fetch only some sources (e.g. {"workday"}: the one GitHub's servers
     # can't reach, fetched from the user's own PC instead).
     if sources:
