@@ -21,11 +21,13 @@ python -m streamlit run tailor_app.py
 # Print follow-ups due today
 python main.py follow-ups
 
-# Build the static job feed (preview: writes pages, changes no state)
-python build_feed.py --out feed_out --dry-run
+# Build the daily job queue without writing (needs SHEET_WEBHOOK_URL/SHEET_SECRET in .env)
+python build_feed.py --sink sheet --dry-run
+# Old static HTML preview
+python build_feed.py --sink page --out feed_out --dry-run
 
 # Tests (plain scripts, no pytest)
-python tests/test_feed.py && python tests/test_browse_grouping.py && python tests/test_scoring.py
+python tests/test_sheet.py && python tests/test_feed.py && python tests/test_feed_import.py && python tests/test_browse_grouping.py && python tests/test_scoring.py
 
 # Install deps
 pip install -r requirements.txt
@@ -88,13 +90,19 @@ fetch_all_sources()      # parallel HTTP across ATS platforms (fetcher.py)
 
 - **`tailor_app.py`** — Standalone Streamlit app focused solely on the resume tailor. Imports CSS helpers from `dashboard.py`.
 
-- **`build_feed.py`** + **`feed_config.toml`** + **`.github/workflows/feed.yml`** — The static "new jobs" feed that the external browser agent (Muse) works through. It exists because the Streamlit app couldn't serve that use case on free hosting (see Deployment). Every 2 hours, Actions runs `aggregate()`, then: health gate → exclusions (clearance/citizen-only, manager titles, vendors) → seen-set dedup → `match_resumes` → apply-ease tag by URL host (quick apply / account required / external) → per-company cap → daily budget. It publishes `index.html`, `latest.html`, `jobs.json` and `archive/` to the **public** repo `trxdarkop/job-feed` (GitHub Pages), pushing via the `FEED_REPO_TOKEN` secret. State (`jobs.json` = today's list + budget, `seen.json` = dedup set, pruned after 60 days) lives in that feed repo, not here, so this repo gets no daily bot commits. Constraints:
-  - Top-level imports stay stdlib-only, because `--check-budget` runs before `pip install` so capped-out runs cost seconds.
-  - Never import `dashboard.py` from it (that pulls in Streamlit).
-  - Every rendered field goes through `html.escape`, and `safe_url` drops non-http(s) links (third-party data on a public page).
-  - Resume **filenames are never shown**, only labels from `[resume_labels]` (the filenames contain the user's name).
-  - **H1B:** per-company stats live in the feed repo's `h1b.json` (30-day TTL), looked up with `h1b_lookup._fetch_one`. That now returns `None` when every year request fails (site down or blocked), versus an empty-but-real result. `None` is never cached in either the feed or the dashboard's `h1b_cache` table; previously an outage was cached as "no filings" for 30 days.
-  - **Outputs:** `archive/YYYY-MM-DD.json` and `archive/index.json` feed the dashboard's **📥 Feed Import** page (`page_feed_import`), which upserts with `notify=False` so importing doesn't fire new-job webhooks, and never downgrades interview/offer/rejected. Archive files older than 60 days are pruned.
+- **`build_feed.py`** + **`sheet_sink.py`** + **`sheet/apps_script.gs`** + **`feed_config.toml`** + **`.github/workflows/feed.yml`** — The daily job queue the external browser agent (Muse) works through. It exists because the Streamlit app couldn't serve that use case on free hosting (see Deployment). Every 2 hours (cron at `:23`, because GitHub drops `:00` runs under load), Actions runs `aggregate()`, then: health gate → exclusions (clearance/citizen-only, manager titles, vendors) → seen-set dedup → `match_resumes` → apply-ease tag by URL host (quick apply / account required / external) → per-company cap → daily budget. It then appends rows to the **"Job Queue" Google Sheet** (`--sink sheet`).
+  - **The sheet is the state.** Every row ever added is "seen" (by Job ID and by `job_key`), and rows whose `Added (ET)` starts with today count toward the 60/day budget and per-company cap (`sheet_state_to_seen`). Nothing else persists between runs except the H1B cache (`.feed_state/h1b.json`, carried by `actions/cache`).
+  - **Write path:** `sheet_sink.py` (stdlib `urllib`) POSTs `{secret, action: state|append, rows}` to the Apps Script web app (`SHEET_WEBHOOK_URL` + `SHEET_SECRET` secrets). Apps Script answers POST with a 302 to a GET URL, and urllib follows it. Any non-ok or non-JSON reply raises `SheetError` and the run exits 2. An HTML reply almost always means the deployment's access isn't "Anyone".
+  - **Columns** are defined twice and must match: `sheet_sink.COLUMNS` and `HEADERS` in `apps_script.gs`. Status (col 1) and Notes are Muse's; the build never edits existing rows, it only appends.
+  - **Formula injection:** cells starting with `= + - @` get a leading `'` (`sheet_sink._cell`). Job titles are third-party text.
+  - Previously (Nov 2026) this published static HTML to a public `trxdarkop/job-feed` repo via `FEED_REPO_TOKEN`. That path failed 41/41 runs on a bad token and was retired. `--sink page --out DIR` still renders it for local preview, and the page tests still cover it.
+  - Constraints:
+    - Top-level imports in `build_feed.py` and all of `sheet_sink.py` stay stdlib-only, because `--check-budget` runs before `pip install` so capped-out runs cost seconds.
+    - Never import `dashboard.py` from it (that pulls in Streamlit).
+    - In page mode, every rendered field goes through `html.escape` and `safe_url` drops non-http(s) links.
+    - Resume **filenames are never shown**, only labels from `[resume_labels]` (the filenames contain the user's name).
+  - **H1B:** per-company stats are cached 30 days in `--state-dir/h1b.json`, looked up with `h1b_lookup._fetch_one`. That returns `None` when every year request fails (site down or blocked), versus an empty-but-real result. `None` is never cached in either the feed or the dashboard's `h1b_cache` table; previously an outage was cached as "no filings" for 30 days.
+  - **Dashboard 📥 Feed Import** (`page_feed_import`) reads the sheet through the same `state` call (needs `SHEET_WEBHOOK_URL` / `SHEET_SECRET` in `.env`). Rows Muse marked Applied come pre-ticked. It upserts with `notify=False` so importing doesn't fire new-job webhooks, and never downgrades interview/offer/rejected.
   - **Workday:** `fetch_workday` reads each tenant's `jobFamilyGroup` facet per fetch and applies the tech-looking values (`_workday_tech_facets`). Keyword search can't replace this, because some tenants (NVIDIA) return search results by relevance, oldest-first. The unfiltered 240 newest at CVS were all pharmacy; what the filter dropped elsewhere was false positives ("Assistant Manager Front End"). `all_jobs: True` on a tenant opts out.
   - `filter.py`'s front-end pattern blocklists retail/finance jargon (coach, cashier, team leader, assistant manager, lending, ...). It uses a blocklist rather than requiring "engineer" nearby, which would drop real roles like "Frontend Software Engineering Intern".
 

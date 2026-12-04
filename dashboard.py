@@ -2524,96 +2524,69 @@ def page_follow_ups():
                     st.rerun()
 
 
-def _feed_base_url() -> str:
-    url = os.environ.get("FEED_URL", "")
-    if not url:
-        try:
-            import tomllib
-            with open(Path(__file__).parent / "feed_config.toml", "rb") as f:
-                url = tomllib.load(f).get("feed_url", "")
-        except Exception:
-            url = ""
-    return (url.rstrip("/") + "/") if url else ""
+@st.cache_data(ttl=120, show_spinner=False)
+def _fetch_sheet_rows(url: str, secret: str) -> list[dict]:
+    from sheet_sink import fetch_state
+    return fetch_state(url, secret)
 
 
-@st.cache_data(ttl=300, show_spinner=False)
-def _fetch_feed_json(url: str) -> dict:
-    import requests
-    r = requests.get(url, timeout=15)
-    r.raise_for_status()
-    return r.json()
-
-
-def _feed_record_to_job(r: dict) -> dict:
-    """A jobs.json record → the dict shape upsert_jobs expects. Same ids as a local fetch."""
+def _sheet_row_to_job(r: dict) -> dict:
+    """A Job Queue sheet row → the dict shape upsert_jobs expects. Same ids as a local fetch."""
+    loc = r.get("location") or ""
     return {
         "id": r["id"], "company": r.get("company") or "", "title": r.get("title") or "",
-        "location": r.get("location") or "", "apply_url": r.get("apply_url") or "",
-        "posted_at": r.get("posted_at") or datetime.now(timezone.utc).isoformat(),
-        "source": r.get("source") or "feed", "experience_level": r.get("experience_level") or "Mid",
-        "work_type": r.get("work_type") or "Onsite", "description_snippet": r.get("snippet") or "",
-        "salary_min": r.get("salary_min"), "salary_max": r.get("salary_max"),
-        "salary_currency": "USD" if r.get("salary_min") else None,
+        "location": loc, "apply_url": r.get("apply_url") or "",
+        "posted_at": r.get("posted") or datetime.now(timezone.utc).isoformat(),
+        "source": "feed", "experience_level": "Mid",
+        "work_type": "Remote" if "remote" in loc.lower() else "Onsite", "description_snippet": "",
         "is_vendor": 0, "vendor_name": "", "client_hint": "",
     }
 
 
 def page_feed_import():
     st.markdown('<p class="gradient-header">📥 Feed Import</p>', unsafe_allow_html=True)
-    st.markdown('<p class="page-subtitle">Bring the jobs from the daily feed into your tracker — '
-                'tick the ones Muse (or you) actually applied to.</p>', unsafe_allow_html=True)
+    st.markdown('<p class="page-subtitle">Bring jobs from the Job Queue sheet into your tracker. '
+                'Rows Muse marked Applied come pre-ticked.</p>', unsafe_allow_html=True)
 
-    base = st.text_input("Feed URL", value=_feed_base_url(), key="feed_import_url",
-                         help="The published job-feed page, e.g. https://you.github.io/job-feed/")
-    if not base:
-        st.info("Set `feed_url` in feed_config.toml (or the FEED_URL env var) to your published feed.")
+    url, secret = os.environ.get("SHEET_WEBHOOK_URL", ""), os.environ.get("SHEET_SECRET", "")
+    if not url or not secret:
+        st.info("Add `SHEET_WEBHOOK_URL` and `SHEET_SECRET` to your `.env` (the same values as the "
+                "GitHub secrets), then restart the dashboard.")
         return
-    base = base.rstrip("/") + "/"
+    try:
+        rows = [r for r in _fetch_sheet_rows(url, secret) if r.get("id")]
+    except Exception as e:
+        st.error(f"Couldn't read the Job Queue sheet — {e}")
+        return
+    if not rows:
+        st.info("The sheet has no jobs yet. The scheduled build adds them every couple of hours.")
+        return
 
-    try:
-        dates = _fetch_feed_json(base + "archive/index.json").get("dates", [])
-    except Exception:
-        dates = []
-    if not dates:
-        try:
-            dates = [_fetch_feed_json(base + "jobs.json").get("date")]
-        except Exception as e:
-            st.error(f"Couldn't reach the feed at {base} — {e}")
-            return
-    day = st.selectbox("Day", dates, key="feed_import_day")
-    try:
-        data = _fetch_feed_json(f"{base}archive/{day}.json")
-    except Exception:
-        try:
-            data = _fetch_feed_json(base + "jobs.json")
-        except Exception as e:
-            st.error(f"Couldn't load {day}: {e}")
-            return
-    records = [r for r in data.get("jobs", []) if r.get("id")]
-    if not records:
-        st.info("No jobs in the feed for that day.")
-        return
+    dates = sorted({str(r.get("added") or "")[:10] for r in rows if r.get("added")}, reverse=True)
+    day = st.selectbox("Day added", dates, key="feed_import_day")
+    records = [r for r in rows if str(r.get("added") or "").startswith(day)]
 
     local_status = {j["id"]: j.get("status") for j in cached_all_jobs()}
     already = sum(1 for r in records if local_status.get(r["id"]) in ("applied", "interview", "offer", "rejected"))
-    m1, m2, m3 = st.columns(3)
-    m1.metric("Jobs in feed", len(records))
-    m2.metric("Already past 'saved'", already)
-    m3.metric("Not in tracker yet", sum(1 for r in records if r["id"] not in local_status))
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Jobs that day", len(records))
+    m2.metric("Muse marked Applied", sum(1 for r in records if (r.get("status") or "").lower() == "applied"))
+    m3.metric("Already past 'saved'", already)
+    m4.metric("Not in tracker yet", sum(1 for r in records if r["id"] not in local_status))
 
     select_all = st.checkbox("Tick all", key=f"feed_import_all_{day}",
                              help="Use this when Muse worked through the whole list.")
     df = pd.DataFrame([{
-        "Applied": select_all or local_status.get(r["id"]) == "applied",
-        "Title": r.get("title"), "Company": r.get("company"),
-        "Match": f"{round(float(r.get('match') or 0) * 100)}%",
-        "Resume": r.get("use_resume"), "Apply type": r.get("apply_ease"),
+        "Applied": select_all or (r.get("status") or "").lower() == "applied"
+                   or local_status.get(r["id"]) == "applied",
+        "Title": r.get("title"), "Company": r.get("company"), "Match": r.get("match"),
+        "Resume": r.get("use_resume"), "Sheet status": r.get("status") or "—",
         "In tracker": local_status.get(r["id"]) or "—",
         "id": r["id"],
     } for r in records])
     edited = st.data_editor(
         df, hide_index=True, width="stretch", key=f"feed_import_editor_{day}_{select_all}",
-        disabled=["Title", "Company", "Match", "Resume", "Apply type", "In tracker", "id"],
+        disabled=["Title", "Company", "Match", "Resume", "Sheet status", "In tracker", "id"],
         column_config={"Applied": st.column_config.CheckboxColumn("Applied"),
                        "id": None},
     )
@@ -2624,7 +2597,7 @@ def page_feed_import():
             ticked = set(edited.loc[edited["Applied"], "id"])
             # Never pull a job back to "applied" from interview/offer/rejected.
             to_apply = [i for i in ticked if local_status.get(i) not in ("interview", "offer", "rejected")]
-            upsert_jobs([_feed_record_to_job(r) for r in records if r["id"] in ticked], notify=False)
+            upsert_jobs([_sheet_row_to_job(r) for r in records if r["id"] in ticked], notify=False)
             bulk_update_status(to_apply, "applied")
             _invalidate_job_caches()
             st.toast(f"Marked {len(to_apply)} jobs as applied.")
@@ -2632,7 +2605,7 @@ def page_feed_import():
     with c2:
         if st.button("Add all to tracker as saved", width="stretch",
                      help="Imports every job on this day without changing any existing status."):
-            new = upsert_jobs([_feed_record_to_job(r) for r in records], notify=False)
+            new = upsert_jobs([_sheet_row_to_job(r) for r in records], notify=False)
             _invalidate_job_caches()
             st.toast(f"Added {len(new)} new jobs to the tracker.")
             st.rerun()

@@ -1,24 +1,22 @@
 """
 End-to-end check of the dashboard's Feed Import page, run headlessly with
-Streamlit's AppTest against a throwaway copy of the DB and a local HTTP server
-serving a generated feed. Never touches the real jobs.db.
+Streamlit's AppTest against a throwaway DB and a local mock of the Job Queue
+sheet's web app. Never touches the real jobs.db.
 
     python tests/test_feed_import.py
 """
-import functools
-import http.server
 import os
 import pathlib
 import shutil
 import sqlite3
 import sys
 import tempfile
-import threading
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
 
 RESULTS: list[tuple[bool, str]] = []
 
@@ -56,29 +54,19 @@ def main():
     tracker.set_status("feedjob1", "interview")
 
     import build_feed as bf
-    cfg = bf.load_config(bf.DEFAULT_CONFIG)
-    now = bf.now_et()
-    today = now.date().isoformat()
-    recs = []
+    from sheet_mock import MockSheet
+    today = bf.now_et().date().isoformat()
+    sheet = MockSheet()
+    # feedjob1: already "interview" locally. feedjob2: Muse marked it Applied in the sheet.
     for i in range(1, 5):
-        job = {"id": f"feedjob{i}", "title": f"Software Engineer {i}", "company": "Acme" if i == 1 else f"Co{i}",
-               "location": "Remote - US", "work_type": "Remote",
-               "posted_at": datetime.now(timezone.utc) - timedelta(hours=i),
-               "apply_url": f"https://jobs.lever.co/co/{i}", "description_snippet": "Build APIs.",
-               "source": "lever"}
-        recs.append(bf.to_record({"job": job, "url": job["apply_url"], "ease": "easy",
-                                  "resume": "r.pdf", "score": 0.7, "skills": []}, {}, now.isoformat()))
-    feed = tmp / "feed"
-    bf.write_outputs(feed, today=today, today_jobs=recs, batch=recs, now=now, cfg=cfg,
-                     seen={"ids": {}, "keys": {}}, h1b={})
-    check("archive day JSON written", (feed / "archive" / f"{today}.json").exists(), True)
-    check("archive index JSON written", (feed / "archive" / "index.json").exists(), True)
-
-    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(feed))
-    handler.log_message = lambda *a, **k: None
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    os.environ["FEED_URL"] = f"http://127.0.0.1:{srv.server_address[1]}/"
+        sheet.add_row(id=f"feedjob{i}", title=f"Software Engineer {i}", company="Acme" if i == 1 else f"Co{i}",
+                      apply_url=f"https://jobs.lever.co/co/{i}", location="Remote - US", match="70%",
+                      use_resume="Backend", added=f"{today} 07:23", posted=today,
+                      status="Applied" if i == 2 else "")
+    sheet.add_row(id="olderjob", title="Old Engineer", company="OldCo", apply_url="https://jobs.lever.co/o/1",
+                  added="2000-01-01 07:23")
+    os.environ["SHEET_WEBHOOK_URL"] = sheet.url
+    os.environ["SHEET_SECRET"] = sheet.secret
     os.environ.pop("APP_PASSWORD", None)
 
     try:
@@ -87,9 +75,19 @@ def main():
         at.run()
         at.sidebar.radio[0].set_value("📥 Feed Import").run()
         check("page renders without exceptions", len(at.exception), 0)
-        titles = [m.value for m in at.metric]
-        check("shows 4 jobs in feed", titles[0] if titles else None, "4")
-        check("1 already past saved (the interview)", titles[1] if len(titles) > 1 else None, "1")
+        check("days come from the sheet, newest first", at.selectbox(key="feed_import_day").value, today)
+        metrics = [m.value for m in at.metric]
+        check("4 jobs that day (older day excluded)", metrics[0] if metrics else None, "4")
+        check("1 marked Applied by Muse", metrics[1] if len(metrics) > 1 else None, "1")
+        check("1 already past saved (the interview)", metrics[2] if len(metrics) > 2 else None, "1")
+
+        btn = next(b for b in at.button if "Mark ticked as applied" in b.label)
+        btn.click().run()
+        con = sqlite3.connect(db)
+        status = dict(con.execute("SELECT id, status FROM applications WHERE id LIKE 'feedjob%'"))
+        con.close()
+        check("Muse's Applied row imported as applied without ticking", status.get("feedjob2"), "applied")
+        check("unticked rows not imported", "feedjob3" in status, False)
 
         at.checkbox(key=f"feed_import_all_{today}").check().run()
         btn = next(b for b in at.button if "Mark ticked as applied" in b.label)
@@ -99,11 +97,11 @@ def main():
         con = sqlite3.connect(db)
         status = dict(con.execute("SELECT id, status FROM applications WHERE id LIKE 'feedjob%'"))
         con.close()
-        check("all 4 feed jobs now in the tracker", len(status), 4)
+        check("all 4 jobs now in the tracker", len(status), 4)
         check("new jobs marked applied", [status.get(f"feedjob{i}") for i in (2, 3, 4)], ["applied"] * 3)
         check("interview NOT downgraded to applied", status.get("feedjob1"), "interview")
     finally:
-        srv.shutdown()
+        sheet.close()
         shutil.rmtree(tmp, ignore_errors=True)
 
     failed = [n for ok, n in RESULTS if not ok]

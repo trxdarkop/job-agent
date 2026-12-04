@@ -9,3 +9,4 @@ scratch/
 pip/
 _archive_removed_autoapply/
 feed_out/
+.feed_state/

@@ -2,10 +2,12 @@ name: Job feed
 
 on:
   schedule:
-    - cron: "0 */2 * * *"
+    # Off the top of the hour: GitHub delays or drops scheduled runs at :00 under
+    # load (runs at "0 */2" fired only 1-3 times a day instead of 12).
+    - cron: "23 */2 * * *"
   workflow_dispatch:
 
-# Never run two builds at once — they'd race on the feed repo's jobs.json/seen.json.
+# Never run two builds at once — they'd both read the sheet, then both append.
 concurrency:
   group: job-feed
   cancel-in-progress: false
@@ -17,6 +19,9 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      SHEET_WEBHOOK_URL: ${{ secrets.SHEET_WEBHOOK_URL }}
+      SHEET_SECRET: ${{ secrets.SHEET_SECRET }}
     steps:
       - uses: actions/checkout@v4
 
@@ -25,24 +30,26 @@ jobs:
           python-version: "3.13"
           cache: pip
 
-      - name: Check out feed repo
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ vars.FEED_REPO || 'trxdarkop/job-feed' }}
-          token: ${{ secrets.FEED_REPO_TOKEN }}
-          path: feed
-
-      # Stdlib-only: once today's cap is filled, the rest of the day's runs stop
-      # here in seconds instead of installing deps and fetching for nothing.
+      # Stdlib-only: once today's 60 are in the sheet, the rest of the day's runs
+      # stop here in seconds instead of installing deps and fetching for nothing.
       - name: Check today's budget
         id: budget
-        run: python build_feed.py --check-budget --out feed
+        run: python build_feed.py --sink sheet --check-budget
 
       - name: Install dependencies
         if: steps.budget.outputs.skip != 'true'
         run: pip install -r requirements.txt
 
-      - name: Build feed
+      # H1B sponsor lookups are cached 30 days; this carries the cache between runs.
+      - name: Restore H1B cache
+        if: steps.budget.outputs.skip != 'true'
+        uses: actions/cache@v4
+        with:
+          path: .feed_state
+          key: h1b-${{ github.run_id }}
+          restore-keys: h1b-
+
+      - name: Build and append to sheet
         if: steps.budget.outputs.skip != 'true'
         env:
           ADZUNA_APP_ID: ${{ secrets.ADZUNA_APP_ID }}
@@ -53,18 +60,4 @@ jobs:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
-        run: python build_feed.py --out feed
-
-      - name: Publish
-        if: steps.budget.outputs.skip != 'true'
-        working-directory: feed
-        run: |
-          git config user.name "job-feed-bot"
-          git config user.email "job-feed-bot@users.noreply.github.com"
-          git add -A
-          if git diff --cached --quiet; then
-            echo "No changes to publish."
-          else
-            git commit -m "Feed update $(TZ=America/New_York date '+%Y-%m-%d %H:%M %Z')"
-            git push
-          fi
+        run: python build_feed.py --sink sheet --state-dir .feed_state

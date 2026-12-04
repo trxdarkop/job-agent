@@ -1,4 +1,4 @@
-"""Build the static "new jobs" page (index.html + jobs.json) that Muse works through."""
+"""Fetch, filter and score new jobs, then append them to the Job Queue Google Sheet Muse works through (or write a static preview page)."""
 
 # Top-level imports are stdlib only: `--check-budget` runs in CI before
 # `pip install`, so a run that has nothing to do costs seconds, not minutes.
@@ -591,21 +591,66 @@ def _emit_output(name: str, value: str) -> None:
     print(f"{name}={value}")
 
 
+def sheet_state_to_seen(rows: list[dict], today: str) -> tuple[dict, list[dict]]:
+    """
+    The sheet is the memory: every row ever added is "seen" (by Job ID and by
+    normalized company|title), and rows whose Added date is today count toward
+    the daily cap and the per-company cap.
+    """
+    seen = {"ids": {}, "keys": {}}
+    for r in rows:
+        if r.get("id"):
+            seen["ids"][r["id"]] = today
+        if r.get("company") or r.get("title"):
+            seen["keys"][job_key(r)] = today
+    return seen, sheet_rows_today(rows, today)
+
+
+def sheet_rows_today(rows: list[dict], today: str) -> list[dict]:
+    # Stdlib only (used by --check-budget before deps are installed).
+    return [r for r in rows if str(r.get("added") or "").startswith(today)]
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--out", required=True, help="Feed output directory (the job-feed repo checkout)")
+    ap.add_argument("--sink", choices=["sheet", "page"],
+                    default="sheet" if os.environ.get("SHEET_WEBHOOK_URL") else "page",
+                    help="sheet: append to the Job Queue Google Sheet (default when SHEET_WEBHOOK_URL "
+                         "is set). page: write static HTML into --out (local preview).")
+    ap.add_argument("--out", help="Page sink: output directory")
+    ap.add_argument("--state-dir", help="Where the H1B cache lives (sheet sink default: .feed_state)")
     ap.add_argument("--config", default=str(DEFAULT_CONFIG))
     ap.add_argument("--check-budget", action="store_true",
                     help="Only report whether today's cap is already reached (stdlib only)")
     ap.add_argument("--dry-run", action="store_true",
-                    help="Write preview pages but leave jobs.json / seen.json untouched")
+                    help="Fetch and select, but write nothing (sheet: print the rows instead)")
     args = ap.parse_args(argv)
 
-    out = Path(args.out)
     cfg = load_config(Path(args.config))
     now = now_et()
     today = now.date().isoformat()
-    today_jobs = load_today(out, today)
+
+    sheet_rows: list[dict] = []
+    if args.sink == "sheet":
+        import sheet_sink
+        url, secret = os.environ.get("SHEET_WEBHOOK_URL", ""), os.environ.get("SHEET_SECRET", "")
+        if not url or not secret:
+            print("::error::SHEET_WEBHOOK_URL and SHEET_SECRET must both be set for --sink sheet.")
+            return 2
+        try:
+            sheet_rows = sheet_sink.fetch_state(url, secret)
+        except sheet_sink.SheetError as e:
+            print(f"::error::{e}")
+            return 2
+        today_jobs = sheet_rows_today(sheet_rows, today)
+        state_dir = Path(args.state_dir or ".feed_state")
+        out = None
+    else:
+        if not args.out:
+            ap.error("--out is required for --sink page")
+        out = Path(args.out)
+        state_dir = Path(args.state_dir) if args.state_dir else out
+        today_jobs = load_today(out, today)
     budget = remaining_budget(len(today_jobs), cfg["daily_cap"])
 
     if args.check_budget:
@@ -665,17 +710,21 @@ def main(argv=None) -> int:
         job_skills = _extract_skills(f"{job.get('title') or ''} {full}")
         return (name, score, sorted(job_skills & _resume_features(name, resumes[name])["skills"]))
 
-    seen = load_seen(out)
-    prune_seen(seen, today)
+    if args.sink == "sheet":
+        seen, today_jobs = sheet_state_to_seen(sheet_rows, today)
+    else:
+        seen = load_seen(out)
+        prune_seen(seen, today)
     picked, stats = select_jobs(jobs, seen, today_jobs, cfg, budget, score_fn)
     added_at = now.isoformat(timespec="minutes")
     batch = [to_record(p, cfg["resume_labels"], added_at) for p in picked]
     for r in batch:
         seen["ids"][r["id"]] = today
         seen["keys"][job_key(r)] = today
-    all_today = today_jobs + batch
+    # The sheet already holds earlier batches; only the page re-renders all of today.
+    all_today = batch if args.sink == "sheet" else today_jobs + batch
 
-    h1b_cache = load_h1b(out)
+    h1b_cache = load_h1b(state_dir)
     if cfg.get("h1b", True) and all_today:
         from h1b_lookup import _fetch_one, classify
         looked, failed = refresh_h1b(h1b_cache, [r["company"] for r in all_today], today, _fetch_one, classify)
@@ -685,13 +734,37 @@ def main(argv=None) -> int:
             print("::warning::Most H1B lookups failed — h1bdata.info may be down. Badges will fill in later.")
 
     print(f"Selection: {json.dumps(stats)}")
-    print(f"Published {len(batch)} new jobs this run; {len(all_today)}/{cfg['daily_cap']} today.")
-    write_outputs(out, today=today, today_jobs=all_today, batch=batch, now=now, cfg=cfg,
-                  seen=None if args.dry_run else seen, h1b=h1b_cache)
+    total_today = len(today_jobs) + len(batch)
+
+    if args.sink == "sheet":
+        import sheet_sink
+        added_label = now.strftime("%Y-%m-%d %H:%M")
+        rows = [sheet_sink.to_sheet_row(r, added_label) for r in batch]
+        if args.dry_run:
+            print(f"[dry-run] Would append {len(rows)} rows ({total_today}/{cfg['daily_cap']} today):")
+            print(" | ".join(sheet_sink.COLUMNS))
+            for row in rows:
+                print(" | ".join(row))
+        else:
+            try:
+                res = sheet_sink.append_rows(os.environ["SHEET_WEBHOOK_URL"], os.environ["SHEET_SECRET"], rows)
+            except sheet_sink.SheetError as e:
+                print(f"::error::{e}")
+                return 2
+            print(f"Appended {res.get('appended', 0)} rows to the sheet; "
+                  f"{total_today}/{cfg['daily_cap']} today, {res.get('total', '?')} rows total.")
+            state_dir.mkdir(parents=True, exist_ok=True)
+            (state_dir / "h1b.json").write_text(json.dumps(h1b_cache, indent=0, sort_keys=True), encoding="utf-8")
+    else:
+        print(f"Published {len(batch)} new jobs this run; {total_today}/{cfg['daily_cap']} today.")
+        write_outputs(out, today=today, today_jobs=all_today, batch=batch, now=now, cfg=cfg,
+                      seen=None if args.dry_run else seen, h1b=h1b_cache)
+
     if batch and not args.dry_run:
         from webhooks import configured_targets, notify_new_jobs
         if configured_targets():
-            notify_new_jobs(batch, wait=True, link=cfg.get("feed_url") or None)
+            link = cfg.get("sheet_url") or cfg.get("feed_url") or None
+            notify_new_jobs(batch, wait=True, link=link)
             print(f"Notified: {', '.join(configured_targets())}")
     return 0
 

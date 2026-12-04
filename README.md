@@ -22,59 +22,79 @@ python main.py fetch --days 5 --limit 50   # pull jobs into jobs.db
 python main.py dashboard                   # http://localhost:8502
 ```
 
-## Daily job feed (for Muse / any browser agent)
+## Daily job sheet (for Muse / any browser agent)
 
-A static page of **new jobs only**, rebuilt every 2 hours by GitHub Actions and
-served from GitHub Pages: `https://trxdarkop.github.io/job-feed/`. Each job has
-a plain Apply link, the resume to use, and whether it's a quick apply or needs
-an account. Nothing runs on a web server, so it loads instantly and never sleeps.
+GitHub Actions runs `build_feed.py` every 2 hours on GitHub's servers, so your
+computer can be off. Each run appends **new jobs only** to a private Google
+Sheet called "Job Queue". In the morning you tell Muse to work through it.
 
-- `index.html`: today's jobs, newest batch first. `latest.html`: just the
-  last run's batch. `jobs.json`: same data, machine-readable. `feed.xml`: RSS,
-  so you can subscribe in any reader or phone app. `archive/`: past days.
-- Each job shows the match %, which resume to use, the skills it matched on,
-  and whether it's quick apply (Greenhouse / Lever / Ashby, including boards
-  embedded on company sites) or needs an account (Workday, iCIMS, ...).
-- **Alerts:** add a `SLACK_WEBHOOK_URL`, `DISCORD_WEBHOOK_URL`, or
-  `WEBHOOK_URL` secret and each new batch posts there with a link to the feed.
-- **H1B badge** on every job (frequent / active / some / past / none),
-  using Labor Department filings from h1bdata.info, cached 30 days in the feed
-  repo. Includes an "H1B sponsors only" filter. If the lookup fails, the badge
-  is simply left off; it's never cached as "no sponsorship".
-- **Done checkboxes** on the page to track what's been applied to (saved in
-  that browser), plus a "Hide done" filter.
-- **Track it in your dashboard:** the dashboard's **📥 Feed Import** page loads
-  any day's feed. Tick what was applied to (or "Tick all"), and it adds those
-  jobs to your tracker as applied. It never moves a job back from interview,
-  offer, or rejected.
-- **Never repeats a job.** Published jobs go into `seen.json` (by id and by
-  company + title).
-- **60 new jobs a day, filled early.** Once the day's cap is reached, the
-  remaining runs that day stop in seconds without fetching.
-- **Filters** (edit `feed_config.toml`, push, and the next run picks it up):
-  clearance / US-citizen-only and Manager/Director roles excluded, vendor
-  postings off, minimum match 0.5, at most 5 per company per day. The
-  clearance check reads the **full** job description, not just the preview,
-  because those requirements are usually buried further down.
-- **Fails loudly.** If a fetch comes back suspiciously thin (fewer than 5,000
-  raw postings, or Greenhouse returns 0), the run goes red and the current page
-  stays up, instead of publishing an empty list as if it were real.
-- Marking a job Applied in the dashboard doesn't reach the feed. The two are
-  independent.
+Columns: `Status | Apply link | Job title | Company | Use resume | Match |
+Apply type | H1B | Location | Posted | Added (ET) | Notes | Job ID`
 
-Preview locally (writes pages, changes no state):
+- **Status** starts blank, meaning to do. Muse sets Applied, Skipped or Failed
+  from a dropdown, with any reason in Notes.
+- **60 new jobs a day, filled early.** The day starts at midnight US Eastern,
+  so the first run after midnight fills it and the rows are waiting by morning.
+  Once 60 are in, the rest of that day's runs stop in seconds.
+- **Never repeats a job.** The sheet itself is the memory: anything already in
+  it (by Job ID, or by company + title) is skipped.
+- Within each batch, quick-apply jobs (Greenhouse / Lever / Ashby) come first,
+  then the best match. "Account required" means sites like Workday.
+- **H1B** shows past sponsorship from Labor Department filings (h1bdata.info,
+  cached 30 days). It's history, not a promise.
+- **Filters** live in `feed_config.toml`; push a change and the next run picks
+  it up. Clearance / US-citizen-only and Manager/Director roles are excluded,
+  vendor postings are off, the minimum match is 0.5, and at most 5 jobs per
+  company per day.
+- **Fails loudly.** A suspiciously thin fetch (fewer than 5,000 raw postings,
+  or Greenhouse returns 0) fails the run and adds nothing, instead of filling
+  the sheet with a skewed list.
+- **Alerts (optional):** add a `SLACK_WEBHOOK_URL` or `DISCORD_WEBHOOK_URL`
+  secret, and set `sheet_url` in `feed_config.toml` to put the sheet link in
+  each alert.
+- **Back into your tracker:** the dashboard's **📥 Feed Import** page reads
+  the sheet. Rows Muse marked Applied come pre-ticked, and one click marks them
+  applied in your tracker. It never moves a job back from interview, offer, or
+  rejected.
+
+**What to tell Muse:**
+> Open my "Job Queue" Google Sheet, tab Jobs. Go top to bottom through rows
+> where Status is empty. For each one, open the Apply link and apply using the
+> resume named in "Use resume". Then set Status to Applied, or to Skipped or
+> Failed with a short reason in Notes.
+
+Muse needs the resume files to match those names. `feed_config.toml`
+`[resume_labels]` maps each label to a file, for example "Backend" is
+`Nandu Backend Developer.pdf`.
+
+### One-time setup (~10 minutes)
+1. Create a Google Sheet named **Job Queue**.
+2. Open **Extensions → Apps Script**, delete the sample code, and paste in
+   [`sheet/apps_script.gs`](sheet/apps_script.gs). Save it.
+3. In Apps Script, open **Project Settings** (gear icon) → **Script
+   properties** → **Add script property**. Set the name to `FEED_SECRET` and the
+   value to a long random string, for example from a password manager.
+4. Click **Deploy → New deployment**, pick the **Web app** type, set Execute as
+   **Me** and Who has access to **Anyone**, then **Deploy**. Google will ask you
+   to authorize and say the app isn't verified. Click **Advanced → Go to
+   (project name)**; it's your own script. Copy the **Web app URL** (it ends in
+   `/exec`).
+   - "Anyone" only means anyone can *call* the URL. Without the secret it reads
+     and writes nothing, and the sheet itself stays private to you.
+5. In this repo: **Settings → Secrets and variables → Actions** → add
+   `SHEET_WEBHOOK_URL` (the URL) and `SHEET_SECRET` (the same random string).
+6. Open the **Actions** tab → **Job feed** → **Run workflow** to add the first
+   batch. The header row and Status dropdown are created automatically.
+
+If you edit `apps_script.gs` later, the change only takes effect after
+**Deploy → Manage deployments → edit → Version: New version**.
+
+Try it locally without writing anything (needs the two values in `.env`):
 ```bash
-python build_feed.py --out feed_out --dry-run
+python build_feed.py --sink sheet --dry-run
 ```
-
-One-time setup:
-1. Create a **public** repo `job-feed` (with a README). Under Settings → Pages,
-   deploy from branch `main` / root.
-2. Create a fine-grained token with access to **only** `job-feed`
-   (Contents: read and write).
-3. In this repo: Settings → Secrets and variables → Actions → add
-   `FEED_REPO_TOKEN`. `ADZUNA_APP_ID` / `ADZUNA_APP_KEY` are optional.
-4. Actions tab → "Job feed" → **Run workflow** to publish the first batch.
+`python build_feed.py --sink page --out feed_out --dry-run` still writes the
+old static HTML preview.
 
 ## Keeping the company list healthy
 
