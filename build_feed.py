@@ -142,8 +142,18 @@ def job_key(job: dict) -> str:
     return f"{_norm_company(job.get('company') or '')}|{title}"
 
 
+UNLIMITED = 10**9
+
+
 def remaining_budget(published_today: int, cap: int) -> int:
+    """cap <= 0 means no daily limit: every new matching job is added."""
+    if cap <= 0:
+        return UNLIMITED
     return max(0, cap - published_today)
+
+
+def _today_label(n: int, cap: int) -> str:
+    return f"{n} today" if cap <= 0 else f"{n}/{cap} today"
 
 
 # ── filters ──────────────────────────────────────────────────────────────────
@@ -539,7 +549,8 @@ def write_outputs(out: Path, *, today: str, today_jobs: list[dict], batch: list[
                 '<a href="feed.xml">RSS</a> · <a href="jobs.json">jobs.json</a>')
     index = render_page(
         heading=f"New jobs — {today}",
-        sub=f"{n} of {cfg['daily_cap']} for today · sorted quick-apply first, then best match",
+        sub=(f"{n} for today" if cfg["daily_cap"] <= 0 else f"{n} of {cfg['daily_cap']} for today")
+            + " · sorted quick-apply first, then best match",
         jobs=today_jobs, now=now, updated_label=updated, nav=base_nav,
         empty_msg="No new jobs yet today. The next refresh runs within two hours.")
     latest = render_page(
@@ -741,7 +752,7 @@ def main(argv=None) -> int:
         added_label = now.strftime("%Y-%m-%d %H:%M")
         rows = [sheet_sink.to_sheet_row(r, added_label) for r in batch]
         if args.dry_run:
-            print(f"[dry-run] Would append {len(rows)} rows ({total_today}/{cfg['daily_cap']} today):")
+            print(f"[dry-run] Would append {len(rows)} rows ({_today_label(total_today, cfg['daily_cap'])}):")
             print(" | ".join(sheet_sink.COLUMNS))
             for row in rows:
                 print(" | ".join(row))
@@ -752,11 +763,11 @@ def main(argv=None) -> int:
                 print(f"::error::{e}")
                 return 2
             print(f"Appended {res.get('appended', 0)} rows to the sheet; "
-                  f"{total_today}/{cfg['daily_cap']} today, {res.get('total', '?')} rows total.")
+                  f"{_today_label(total_today, cfg['daily_cap'])}, {res.get('total', '?')} rows total.")
             state_dir.mkdir(parents=True, exist_ok=True)
             (state_dir / "h1b.json").write_text(json.dumps(h1b_cache, indent=0, sort_keys=True), encoding="utf-8")
     else:
-        print(f"Published {len(batch)} new jobs this run; {total_today}/{cfg['daily_cap']} today.")
+        print(f"Published {len(batch)} new jobs this run; {_today_label(total_today, cfg['daily_cap'])}.")
         write_outputs(out, today=today, today_jobs=all_today, batch=batch, now=now, cfg=cfg,
                       seen=None if args.dry_run else seen, h1b=h1b_cache)
 

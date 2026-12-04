@@ -15,7 +15,15 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+import aggregator  # noqa: E402
 import build_feed as bf  # noqa: E402
+
+
+def _no_network(*args, **kwargs):
+    raise AssertionError("test_feed.py is offline; something tried to run a real fetch")
+
+
+aggregator.aggregate = _no_network
 
 RESULTS: list[tuple[bool, str]] = []
 CFG = bf.load_config(bf.DEFAULT_CONFIG)
@@ -187,15 +195,20 @@ def test_outputs_roundtrip_and_check_budget():
               len(re.findall(r'class="apply" href=', idx)),
               json.loads((out / "jobs.json").read_text(encoding="utf-8"))["count"])
 
+        # The shipped config is unlimited (daily_cap = 0), so a cap has to be set
+        # explicitly here. Without it the second call below would do a REAL fetch.
+        capped = out / "capped.toml"
+        capped.write_text((ROOT / "feed_config.toml").read_text(encoding="utf-8")
+                          .replace("daily_cap = 0", "daily_cap = 60"), encoding="utf-8")
         gh_out = out / "gh_output.txt"
         os.environ["GITHUB_OUTPUT"] = str(gh_out)
         try:
-            bf.main(["--out", str(out), "--check-budget"])
+            bf.main(["--sink", "page", "--out", str(out), "--config", str(capped), "--check-budget"])
         finally:
             del os.environ["GITHUB_OUTPUT"]
         check("--check-budget says skip once cap reached", gh_out.read_text().strip(), "skip=true")
 
-        rc = bf.main(["--out", str(out)])
+        rc = bf.main(["--sink", "page", "--out", str(out), "--config", str(capped)])
         check("full run exits 0 without fetching when cap reached", rc, 0)
 
 
@@ -323,6 +336,31 @@ def test_h1b_done_archive():
     check("real 'Front End Design Systems' kept", matches_role("Principal Associate, Front End Design Systems"), True)
 
 
+def test_schedule():
+    print("\n── workflow schedule: 6 AM-8 PM Eastern, every 90 min, 7 days ──")
+    from datetime import date
+    from zoneinfo import ZoneInfo
+    text = (ROOT / ".github" / "workflows" / "feed.yml").read_text(encoding="utf-8")
+    crons = re.findall(r'^\s*-\s*cron:\s*"([^"]+)"', text, re.M)
+    slots = []
+    for c in crons:
+        minute, hours, dom, mon, dow = c.split()
+        check(f"cron '{c}' runs every day of the week", (dom, mon, dow), ("*", "*", "*"))
+        slots += [(int(h), int(minute)) for h in hours.split(",")]
+    base = date(2026, 12, 3)  # standard time: Eastern = UTC-5
+    et = []
+    for h, m in slots:
+        utc = datetime(base.year, base.month, base.day, h, m, tzinfo=timezone.utc)
+        et.append(utc.astimezone(ZoneInfo("America/New_York")))
+    mins = sorted(t.hour * 60 + t.minute for t in et)
+    check("10 runs a day", len(mins), 10)
+    check("first run is after 6:00 AM Eastern", mins[0] >= 6 * 60, True)
+    check("last run is before 8:00 PM Eastern", mins[-1] < 20 * 60, True)
+    check("every gap is exactly 90 minutes", {b - a for a, b in zip(mins, mins[1:])}, {90})
+    check("no run on :00 or :30 (GitHub drops those)", [m % 30 for m in mins if m % 30 == 0], [])
+    check("no duplicate slots", len(set(slots)), len(slots))
+
+
 def main():
     print("=" * 62)
     print("Feed builder suite")
@@ -337,6 +375,7 @@ def main():
     test_outputs_roundtrip_and_check_budget()
     test_new_features()
     test_h1b_done_archive()
+    test_schedule()
     failed = [n for ok, n in RESULTS if not ok]
     print("\n" + "=" * 62)
     print(f"{len(RESULTS) - len(failed)}/{len(RESULTS)} passed")

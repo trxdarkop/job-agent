@@ -54,9 +54,11 @@ def stub_pipeline():
                                                           {"matched_skills": ["python"]})]
 
 
-def write_config(tmp: pathlib.Path) -> str:
+def write_config(tmp: pathlib.Path, cap: int = 60, name: str = "cfg.toml") -> str:
     text = (ROOT / "feed_config.toml").read_text(encoding="utf-8").replace("h1b = true", "h1b = false")
-    p = tmp / "cfg.toml"
+    assert "daily_cap = 0" in text, "shipped config should be unlimited"
+    text = text.replace("daily_cap = 0", f"daily_cap = {cap}")
+    p = tmp / name
     p.write_text(text, encoding="utf-8")
     return str(p)
 
@@ -186,6 +188,40 @@ def test_build_runs():
         n = len(s.rows)
         rc, out = run(["--sink", "sheet", "--config", cfg, "--state-dir", state], s)
         check("full day: exits 0 without appending", (rc, len(s.rows)), (0, n))
+    finally:
+        s.close()
+
+    print("\n── unlimited mode (shipped config: daily_cap = 0) ──")
+    shipped = write_config(tmp, cap=0, name="cfg_unlimited.toml")
+    s = MockSheet()
+    try:
+        for i in range(80):
+            s.add_row(id=f"old{i}", company=f"Old{i}", title="Engineer", added=f"{TODAY} 01:23")
+        JOBS[:] = [fake_job(i) for i in range(200, 300)]  # 100 distinct-company jobs
+        check("budget is unlimited when cap is 0", bf.remaining_budget(5000, 0), bf.UNLIMITED)
+        rc, out = run(["--sink", "sheet", "--config", shipped, "--state-dir", state], s)
+        check("past 60 already today: still appends all 100 new jobs", (rc, len(s.rows) - 80), (0, 100))
+        check("log says 'N today', not N/cap", "180 today" in out, True)
+
+        JOBS.extend(fake_job(i) for i in range(300, 305))
+        rc, out = run(["--sink", "sheet", "--config", shipped, "--state-dir", state], s)
+        check("next hourly run adds only the 5 new ones, no repeats", len(s.rows) - 180, 5)
+        check("still no duplicate Job IDs", len({r[12] for r in s.rows}), len(s.rows))
+
+        rc, out = run(["--sink", "sheet", "--config", shipped, "--state-dir", state], s)
+        check("a run with nothing new appends nothing and succeeds", (rc, len(s.rows) - 185), (0, 0))
+
+        gh = tmp / "gh_output2.txt"
+        os.environ["GITHUB_OUTPUT"] = str(gh)
+        rc, out = run(["--sink", "sheet", "--config", shipped, "--check-budget"], s)
+        check("--check-budget never skips when unlimited", gh.read_text().strip().splitlines()[-1], "skip=false")
+        os.environ.pop("GITHUB_OUTPUT", None)
+
+        many = [fake_job(i, company="SameCo", title=f"Role {i}") for i in range(400, 425)]
+        JOBS[:] = many
+        before = len(s.rows)
+        rc, out = run(["--sink", "sheet", "--config", shipped, "--state-dir", state], s)
+        check("per-company cap (10/day) still applies with no daily cap", len(s.rows) - before, 10)
     finally:
         s.close()
 

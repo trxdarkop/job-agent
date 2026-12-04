@@ -24,18 +24,26 @@ python main.py dashboard                   # http://localhost:8502
 
 ## Daily job sheet (for Muse / any browser agent)
 
-GitHub Actions runs `build_feed.py` every 2 hours on GitHub's servers, so your
-computer can be off. Each run appends **new jobs only** to a private Google
-Sheet called "Job Queue". In the morning you tell Muse to work through it.
+GitHub Actions runs `build_feed.py` on GitHub's servers, so your computer can be
+off. **Schedule: every 90 minutes from 6:17 AM to 7:47 PM US Eastern, 7 days a
+week** (10 runs a day, about 900 of your 2,000 free Actions minutes a month).
+Each run appends **new jobs only** to a private Google Sheet called "Job Queue",
+and Muse can keep checking the sheet for new rows through the day.
+
+The schedule lives in `.github/workflows/feed.yml` as UTC cron lines, which are
+Eastern *Standard* Time. During daylight saving (mid-March to early November)
+the same runs land an hour later on the Eastern clock, 7:17 AM to 8:47 PM.
+`tests/test_feed.py` checks the lines against the window.
 
 Columns: `Status | Apply link | Job title | Company | Use resume | Match |
 Apply type | H1B | Location | Posted | Added (ET) | Notes | Job ID`
 
 - **Status** starts blank, meaning to do. Muse sets Applied, Skipped or Failed
   from a dropdown, with any reason in Notes.
-- **60 new jobs a day, filled early.** The day starts at midnight US Eastern,
-  so the first run after midnight fills it and the rows are waiting by morning.
-  Once 60 are in, the rest of that day's runs stop in seconds.
+- **No daily limit.** Every new job that passes the filters is added
+  (`daily_cap = 0` in `feed_config.toml`; set a number there to cap it).
+  The first run after this change adds the backlog from the last 3 days, and
+  later runs add only what's new.
 - **Never repeats a job.** The sheet itself is the memory: anything already in
   it (by Job ID, or by company + title) is skipped.
 - Within each batch, quick-apply jobs (Greenhouse / Lever / Ashby) come first,
@@ -44,7 +52,7 @@ Apply type | H1B | Location | Posted | Added (ET) | Notes | Job ID`
   cached 30 days). It's history, not a promise.
 - **Filters** live in `feed_config.toml`; push a change and the next run picks
   it up. Clearance / US-citizen-only and Manager/Director roles are excluded,
-  vendor postings are off, the minimum match is 0.5, and at most 5 jobs per
+  vendor postings are off, the minimum match is 0.5, and at most 10 jobs per
   company per day.
 - **Fails loudly.** A suspiciously thin fetch (fewer than 5,000 raw postings,
   or Greenhouse returns 0) fails the run and adds nothing, instead of filling

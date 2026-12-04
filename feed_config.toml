@@ -1,4 +1,4 @@
-# Settings for build_feed.py — the static "new jobs" page Muse works through.
+# Settings for build_feed.py — the Job Queue sheet Muse works through.
 # Edit and push; the next scheduled run picks it up.
 
 # Link to the "Job Queue" Google Sheet — used in Slack/Discord alerts. Optional.
@@ -7,9 +7,9 @@ sheet_url = ""
 # Only consider postings from the last N days.
 days = 3
 
-# Max NEW jobs published per day (US Eastern), across all runs. Runs fill this
-# up early; once it's reached, later runs that day skip fetching entirely.
-daily_cap = 60
+# Max NEW jobs added per day (US Eastern), across all runs. 0 = no limit: every
+# new job that passes the filters is added, every hour.
+daily_cap = 0
 
 # Skip jobs whose best resume match is below this (0-1). Typical scores sit
 # around 0.55-0.60; 0.70+ is a strong match.
@@ -25,8 +25,10 @@ h1b = true
 # sentence-transformers installed in the workflow.
 semantic = false
 
-# Max jobs from any single company per day, so one employer can't flood the page.
-per_company_max = 5
+# Max jobs from any single company per day. Applying to a dozen roles at one
+# employer reads as spam to its recruiters, so this stays bounded even with no
+# daily cap. Raise it if you want more per company.
+per_company_max = 10
 
 # Staffing-agency / consulting postings (Robert Half, TEKsystems, ...). Off by
 # default, matching the dashboard.
