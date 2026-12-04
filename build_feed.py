@@ -252,13 +252,19 @@ def select_jobs(candidates: list[dict], seen: dict, today_jobs: list[dict], cfg:
              "bad_url": 0, "below_min_match": 0, "company_cap": 0, "over_budget": 0}
     pool = []
     seen_now: set[str] = set()
+    ids_now: set[str] = set()
     for job in candidates:
         reason = exclusion_reason(job, cfg)
         if reason:
             stats["excluded"][reason] = stats["excluded"].get(reason, 0) + 1
             continue
         key = job_key(job)
-        if job.get("id") in seen["ids"] or key in seen["keys"] or key in seen_now:
+        # Job ID is the primary key in the sheet's dedup and in the dashboard
+        # tracker (INSERT OR IGNORE). Two postings can share an ID but differ in
+        # title: Workday derives it from the requisition number, so one requisition
+        # listed under two titles collides. Skip the second within a batch.
+        if (job.get("id") in seen["ids"] or key in seen["keys"] or key in seen_now
+                or job.get("id") in ids_now):
             stats["already_seen"] += 1
             continue
         url = safe_url(job.get("apply_url"))
@@ -271,6 +277,7 @@ def select_jobs(candidates: list[dict], seen: dict, today_jobs: list[dict], cfg:
             stats["below_min_match"] += 1
             continue
         seen_now.add(key)
+        ids_now.add(job.get("id"))
         pool.append({"job": job, "url": url, "ease": apply_ease(url),
                      "resume": resume, "score": score,
                      "skills": list(res[2]) if len(res) > 2 else []})

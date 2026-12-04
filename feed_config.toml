@@ -5,15 +5,17 @@
 sheet_url = ""
 
 # Only consider postings from the last N days.
-days = 3
+days = 5
 
 # Max NEW jobs added per day (US Eastern), across all runs. 0 = no limit: every
 # new job that passes the filters is added, every hour.
 daily_cap = 0
 
-# Skip jobs whose best resume match is below this (0-1). Typical scores sit
-# around 0.55-0.60; 0.70+ is a strong match.
-min_match = 0.5
+# Skip jobs whose best resume match is below this (0-1). At 0.10 this almost
+# never removes anything: across ~5,700 real jobs the lowest score was 0.18. So
+# every job that passes the role / US / date / exclusion checks is kept. Typical
+# scores sit around 0.55-0.60; 0.70+ is a strong match. Raise it to be pickier.
+min_match = 0.10
 
 # Look up each company's H1B sponsorship history (h1bdata.info, cached 30 days).
 h1b = true
@@ -30,9 +32,9 @@ semantic = false
 # daily cap. Raise it if you want more per company.
 per_company_max = 10
 
-# Staffing-agency / consulting postings (Robert Half, TEKsystems, ...). Off by
-# default, matching the dashboard.
-include_vendors = false
+# Staffing-agency / consulting postings (Robert Half, TEKsystems, ...) — often
+# W2 contract roles. On. (The dashboard hides them by default; this is separate.)
+include_vendors = true
 
 # Fail-loud health gate: if a fetch comes back thinner than this, the run fails
 # and yesterday's page stays up instead of publishing a misleading empty list.

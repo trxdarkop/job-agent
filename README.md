@@ -42,8 +42,8 @@ Apply type | H1B | Location | Posted | Added (ET) | Notes | Job ID`
   from a dropdown, with any reason in Notes.
 - **No daily limit.** Every new job that passes the filters is added
   (`daily_cap = 0` in `feed_config.toml`; set a number there to cap it).
-  The first run after this change adds the backlog from the last 3 days, and
-  later runs add only what's new.
+  Each run looks back 5 days, so the first run after a settings change adds
+  the backlog and later runs add only what's new.
 - **Never repeats a job.** The sheet itself is the memory: anything already in
   it (by Job ID, or by company + title) is skipped.
 - Within each batch, quick-apply jobs (Greenhouse / Lever / Ashby) come first,
@@ -51,9 +51,11 @@ Apply type | H1B | Location | Posted | Added (ET) | Notes | Job ID`
 - **H1B** shows past sponsorship from Labor Department filings (h1bdata.info,
   cached 30 days). It's history, not a promise.
 - **Filters** live in `feed_config.toml`; push a change and the next run picks
-  it up. Clearance / US-citizen-only and Manager/Director roles are excluded,
-  vendor postings are off, the minimum match is 0.5, and at most 10 jobs per
-  company per day.
+  it up. Clearance / US-citizen-only and Manager/Director roles are excluded.
+  Staffing-agency (vendor) postings are **included**, since many are W2
+  contract roles. The minimum match is 10%, which in practice keeps everything
+  that passes the role / US / date checks (the lowest score seen across ~5,700
+  real jobs was 18%). At most 10 jobs per company per day.
 - **Fails loudly.** A suspiciously thin fetch (fewer than 5,000 raw postings,
   or Greenhouse returns 0) fails the run and adds nothing, instead of filling
   the sheet with a skewed list.

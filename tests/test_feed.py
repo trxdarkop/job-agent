@@ -99,7 +99,11 @@ def test_exclusions():
     check("plain senior SWE kept", r(job(1, title="Senior Software Engineer")), None)
     check("'Platform Engineer' kept", r(job(1, title="Platform Engineer")), None)
     check("'work authorization' wording kept", r(job(1, snippet="Must be authorized to work in the US.")), None)
-    check("vendor excluded by default", r(job(1, is_vendor=1)), "vendor")
+    check("staffing/vendor jobs are kept by the shipped config", r(job(1, is_vendor=1)), None)
+    check("vendor jobs excluded when include_vendors is false",
+          bf.exclusion_reason(job(1, is_vendor=1), dict(CFG, include_vendors=False)), "vendor")
+    check("vendors with a clearance requirement are still excluded",
+          r(job(1, is_vendor=1, title="Java Developer (TS/SCI)")), "clearance/citizenship")
 
 
 def test_seen_and_budget():
@@ -112,6 +116,11 @@ def test_seen_and_budget():
     check("seen by id and by normalized company|title", stats["already_seen"], 2)
     check("unseen job picked", [p["job"]["id"] for p in picked], ["id3"])
 
+    same_id = [job(1, company="Co", title="Backend Engineer"),
+               job(2, company="Co", title="Backend Engineer (Remote)")]
+    same_id[1]["id"] = same_id[0]["id"]  # e.g. one Workday requisition listed under two titles
+    picked, stats = bf.select_jobs(same_id, empty_seen(), [], CFG, 10, fixed_score())
+    check("same Job ID, different titles: only one is added", (len(picked), stats["already_seen"]), (1, 1))
     check("remaining budget", bf.remaining_budget(55, 60), 5)
     check("budget never negative", bf.remaining_budget(70, 60), 0)
     cands = [job(i, company=f"Co{i}") for i in range(10)]
@@ -124,8 +133,14 @@ def test_seen_and_budget():
                                    empty_seen(), today, cfg, 10, fixed_score())
     check("per-company cap counts jobs already published today", (len(picked), stats["company_cap"]), (1, 4))
 
-    picked, stats = bf.select_jobs([job(1)], empty_seen(), [], CFG, 10, fixed_score(0.3))
-    check("below min_match dropped", (len(picked), stats["below_min_match"]), (0, 1))
+    check("shipped min_match is 10%", CFG["min_match"], 0.10)
+    picked, stats = bf.select_jobs([job(1)], empty_seen(), [], CFG, 10, fixed_score(0.12))
+    check("12% match is kept at the 10% threshold", (len(picked), stats["below_min_match"]), (1, 0))
+    picked, stats = bf.select_jobs([job(1)], empty_seen(), [], CFG, 10, fixed_score(0.08))
+    check("8% match is below the 10% threshold", (len(picked), stats["below_min_match"]), (0, 1))
+    picked, stats = bf.select_jobs([job(1)], empty_seen(), [], dict(CFG, min_match=0.5), 10, fixed_score(0.3))
+    check("a stricter min_match still works", (len(picked), stats["below_min_match"]), (0, 1))
+    check("shipped window is 5 days", CFG["days"], 5)
 
     seen = {"ids": {"old": "2026-01-01", "new": "2026-11-05"}, "keys": {}}
     bf.prune_seen(seen, "2026-11-06")
