@@ -292,7 +292,9 @@ def select_jobs(candidates: list[dict], seen: dict, today_jobs: list[dict], cfg:
     picked = []
     for p in pool:
         c = (p["job"].get("company") or "").lower()
-        if per_company.get(c, 0) >= cfg["per_company_max"]:
+        # Staffing firms list many different clients' roles, so the "one employer
+        # flooding the queue" cap does not apply to them.
+        if p["job"].get("source") != "staffing" and per_company.get(c, 0) >= cfg["per_company_max"]:
             stats["company_cap"] += 1
             continue
         if len(picked) >= budget:
@@ -685,6 +687,7 @@ def main(argv=None) -> int:
     sys.path.insert(0, str(ROOT))
     import fetcher
     fetcher.KEEP_FULL_TEXT = True
+    fetcher.STATE_DIR = state_dir   # the staffing reader caches the pages it has read here
     from aggregator import aggregate
     from resume_matcher import _extract_skills, _resume_features, load_resumes, match_resumes
 

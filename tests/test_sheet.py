@@ -252,7 +252,10 @@ def test_build_runs():
 
     print("\n── fetch_all_sources(sources=...) ──")
     import fetcher
+    import staffing_sources
     called = []
+    real_staffing = staffing_sources.fetch_staffing
+    staffing_sources.fetch_staffing = lambda days=5, **kw: called.append("staffing") or []
     real = {n: getattr(fetcher, n) for n in ("fetch_greenhouse", "fetch_workday", "fetch_amazon", "fetch_himalayas")}
     fetcher.fetch_greenhouse = lambda slug: called.append("greenhouse") or []
     fetcher.fetch_workday = lambda t: called.append("workday") or []
@@ -269,8 +272,9 @@ def test_build_runs():
         check("one task per configured tenant", len(called), len(fetcher.WORKDAY_COMPANIES))
         called.clear()
         fetcher.fetch_all_sources()
-        check("no filter: other sources run too", {"greenhouse", "amazon", "workday"} <= set(called), True)
+        check("no filter: other sources run too", {"greenhouse", "amazon", "workday", "staffing"} <= set(called), True)
     finally:
+        staffing_sources.fetch_staffing = real_staffing
         for n, f in real.items():
             setattr(fetcher, n, f)
 

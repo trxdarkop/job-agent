@@ -133,6 +133,11 @@ def test_seen_and_budget():
                                    empty_seen(), today, cfg, 10, fixed_score())
     check("per-company cap counts jobs already published today", (len(picked), stats["company_cap"]), (1, 4))
 
+    staffing = [dict(job(i, title=f"Engineer {i}"), source="staffing") for i in range(5)]
+    picked, stats = bf.select_jobs(staffing, empty_seen(), [], cfg, 10, fixed_score())
+    check("staffing firms are exempt from the per-company cap (each listing is a different client)",
+          (len(picked), stats["company_cap"]), (5, 0))
+
     check("shipped min_match is 10%", CFG["min_match"], 0.10)
     picked, stats = bf.select_jobs([job(1)], empty_seen(), [], CFG, 10, fixed_score(0.12))
     check("12% match is kept at the 10% threshold", (len(picked), stats["below_min_match"]), (1, 0))

@@ -106,6 +106,25 @@ python build_feed.py --sink sheet --dry-run
 `python build_feed.py --sink page --out feed_out --dry-run` still writes the
 old static HTML preview.
 
+### Staffing agencies (W2 contract roles)
+
+`staffing_sources.py` reads three agencies that publish their jobs openly:
+Robert Half, Experis and Dexian. It follows each site's `robots.txt` and
+sitemap, keeps tech-looking job URLs from the last 5 days, and reads the
+JobPosting data on each page. Pages already read are cached in
+`.feed_state/staffing_cache.json` for 10 days, so only new jobs are downloaded.
+The first run reads ~250 pages (about 3 minutes); later runs are quick.
+
+- Staffing jobs are exempt from the per-company cap (each listing is a
+  different client).
+- To add an agency, add an entry to `FIRMS` in `staffing_sources.py`
+  (base URL, job path prefix, how to get a title slug from the URL).
+- Checked and not usable: Randstad (sitemap lists search pages), TEKsystems and
+  Artech (no job URLs in sitemaps). Most others sit behind Bullhorn portals with
+  no public feed.
+- If a firm blocks GitHub's servers, add `staffing` to `--sources` in
+  `run_workday_local.ps1` so the PC fetches it instead.
+
 ### Workday jobs come from your PC, not GitHub
 
 Workday answers GitHub's servers with HTTP 429 (a block on GitHub's shared IP

@@ -154,6 +154,10 @@ def _snippet(html_or_text: str, max_chars: int = 300) -> str:
 KEEP_FULL_TEXT = False
 FULL_TEXT_MAX = 8000
 
+# Where sources that remember what they've already read keep that memory (the staffing
+# reader's page cache). None = no memory, e.g. in the dashboard.
+STATE_DIR = None
+
 
 def _desc(raw: str) -> dict:
     out = {"description_snippet": _snippet(raw)}
@@ -1472,6 +1476,7 @@ def fetch_all_sources(max_workers: int = 16, days: int = 5,
     tasks.append(("jobicy", None))
     tasks.append(("remotive", None))
     tasks.append(("himalayas", None))
+    tasks.append(("staffing", None))   # Robert Half, Experis, Dexian (staffing_sources.py)
     # Optionally fetch only some sources (e.g. {"workday"}: the one GitHub's servers
     # can't reach, fetched from the user's own PC instead).
     if sources:
@@ -1482,7 +1487,7 @@ def fetch_all_sources(max_workers: int = 16, days: int = 5,
         "greenhouse": 0, "lever": 0, "ashby": 0, "workday": 0,
         "workable": 0, "smartrecruiters": 0, "amazon": 0,
         "remoteok": 0, "adzuna": 0, "weworkremotely": 0, "themuse": 0, "usajobs": 0,
-        "arbeitnow": 0, "jobicy": 0, "remotive": 0, "himalayas": 0,
+        "arbeitnow": 0, "jobicy": 0, "remotive": 0, "himalayas": 0, "staffing": 0,
     }
 
     def _run(task):
@@ -1519,6 +1524,9 @@ def fetch_all_sources(max_workers: int = 16, days: int = 5,
             return source, fetch_remotive()
         elif source == "himalayas":
             return source, fetch_himalayas(days=days)
+        elif source == "staffing":
+            from staffing_sources import fetch_staffing  # imports this module; keep it lazy
+            return source, fetch_staffing(days=days)
         else:
             return source, []
 
